@@ -1,0 +1,64 @@
+name: Build & Release PaperKit APK
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests, build debug APK, and run lint
+        run: ./gradlew testDebugUnitTest assembleDebug :app:lintDebug --no-daemon
+
+      - name: Verify zero network permissions in APK
+        run: |
+          AAPT2="$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1)"
+          PERMS="$("$AAPT2" dump permissions app/build/outputs/apk/debug/app-debug.apk)"
+          echo "$PERMS"
+          if echo "$PERMS" | grep -qE "android\.permission\.(INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE)"; then
+            echo "::error::Forbidden network permission detected in APK!"
+            exit 1
+          fi
+
+      - name: Rename debug APK
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/PaperKit-debug-universal.apk
+
+      - name: Upload PaperKit Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaperKit-debug-universal-apk
+          path: app/build/outputs/apk/debug/PaperKit-debug-universal.apk
+          retention-days: 30
+
+      - name: Create GitHub Release with APK on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHA="$(sha256sum app/build/outputs/apk/debug/PaperKit-debug-universal.apk | awk '{print $1}')"
+          gh release create "$GITHUB_REF_NAME" \
+            app/build/outputs/apk/debug/PaperKit-debug-universal.apk \
+            --title "PaperKit $GITHUB_REF_NAME (Debug Universal APK)" \
+            --notes "Automated build of **PaperKit** ($GITHUB_REF_NAME).\n\n- **Zero network permissions verified** via \`aapt2 dump permissions\`\n- **Unit tests**: 100% passing\n- **SHA-256**: \`$SHA\`\n\n> Offline OCR model packs (\`.onnx\` / \`.traineddata\`) can be imported in **Settings → Offline OCR Language Packs**." \
+            --prerelease
