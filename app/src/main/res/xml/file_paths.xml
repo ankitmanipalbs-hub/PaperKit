@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="work_cache" path="paperkit_work/" />
+    <files-path name="documents" path="paperkit_docs/" />
+    <files-path name="ocr_models" path="ocr_models/" />
+    <files-path name="tessdata" path="tessdata/" />
+</paths>

@@ -1,0 +1,33 @@
+# Gradle & Build
+*.iml
+.gradle/
+build/
+*/build/
+*/*/build/
+captures/
+.externalNativeBuild/
+.cxx/
+local.properties
+
+# Android Studio / IntelliJ
+.idea/
+*.ipr
+*.iws
+.navigation/
+.DS_Store
+
+# Signing & Secrets
+*.jks
+*.keystore
+signing.properties
+
+# Generated APK/AAB
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Misc
+*.log
+*.hprof
+.kotlin/

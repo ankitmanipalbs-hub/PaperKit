@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.75"
+        android:scaleY="0.75">
+        <!-- Back layer: sky-blue photo frame rotated counter-clockwise -->
+        <group
+            android:pivotX="42"
+            android:pivotY="52"
+            android:rotation="-12">
+            <path
+                android:fillColor="#5CC5F5"
+                android:pathData="M24,30 Q24,25 29,25 L61,25 Q66,25 66,30 L66,68 Q66,73 61,73 L29,73 Q24,73 24,68 Z" />
+            <path
+                android:fillColor="#2EA5E0"
+                android:pathData="M29,31 L61,31 Q62,31 62,32 L62,62 Q62,63 61,63 L29,63 Q28,63 28,62 L28,32 Q28,31 29,31 Z" />
+        </group>
+
+        <!-- Middle layer: translucent frosted sheet -->
+        <group
+            android:pivotX="51"
+            android:pivotY="54"
+            android:rotation="-4">
+            <path
+                android:fillColor="#99DCEEF8"
+                android:strokeColor="#CCFFFFFF"
+                android:strokeWidth="0.8"
+                android:pathData="M34,30 Q34,26 38,26 L70,26 Q74,26 74,30 L74,73 Q74,77 70,77 L38,77 Q34,77 34,73 Z" />
+        </group>
+
+        <!-- Front layer: crisp white document page rotated slightly clockwise with curled amber corner -->
+        <group
+            android:pivotX="58"
+            android:pivotY="57"
+            android:rotation="6">
+            <!-- Soft drop shadow -->
+            <path
+                android:fillColor="#33020617"
+                android:pathData="M42,35 Q42,31 46,31 L71,31 L81,41 L81,79 Q81,83 77,83 L46,83 Q42,83 42,79 Z" />
+            <!-- Main white page -->
+            <path
+                android:fillColor="#F8FAFC"
+                android:pathData="M40,33 Q40,29 44,29 L69,29 L79,39 L79,77 Q79,81 75,81 L44,81 Q40,81 40,77 Z" />
+            <!-- Warm amber curled corner -->
+            <path
+                android:fillColor="#F59E0B"
+                android:pathData="M69,29 L69,36 Q69,39 72,39 L79,39 Z" />
+            <path
+                android:fillColor="#FBBF24"
+                android:pathData="M69,29 Q72,34 79,39 L72,39 Q69,39 69,36 Z" />
+
+            <!-- Teal camera aperture mark in bottom-right of sheet -->
+            <group
+                android:translateX="66"
+                android:translateY="68">
+                <path
+                    android:fillColor="#0F766E"
+                    android:pathData="M0,-6.5 A6.5,6.5 0 1,1 -0.01,-6.5 Z M0,-2.6 A2.6,2.6 0 1,0 0.01,-2.6 Z"
+                    android:fillType="evenOdd" />
+                <path
+                    android:fillColor="#14B8A6"
+                    android:pathData="M-1,-6.4 L3.6,-5.2 L1.4,-2.1 Z M4.6,-4.4 L6.4,0 L2.5,-0.8 Z M5.5,3.2 L1.9,6.1 L1.1,2.4 Z M-0.8,6.4 L-5.1,4.0 L-1.9,1.8 Z M-6.2,1.6 L-5.6,-3.2 L-2.4,-1.0 Z M-3.8,-5.2 L1.0,-6.3 L-0.4,-2.5 Z" />
+            </group>
+        </group>
+    </group>
+</vector>
