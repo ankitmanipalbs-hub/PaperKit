@@ -77,6 +77,7 @@ object PdfTextInspector {
         val strippedFontKey: String,
         val colorArgb: Int,
         val drawOrder: Int,
+        val isLegacyRupee: Boolean = false,
         var hasTrailingSpace: Boolean = false,
     ) {
         val width: Float get() = (endX - x).coerceAtLeast(0f)
@@ -131,6 +132,7 @@ object PdfTextInspector {
         val (_, pageHeight) = PdfPageGeometry.displaySize(cropBox, page.rotation)
 
         val captured = mutableListOf<CapturedGlyph>()
+        val isLegacyRupeeByFont = HashMap<String, Boolean>()
         var drawCounter = 0
 
         val stripper = object : PDFTextStripper() {
@@ -200,8 +202,20 @@ object PdfTextInspector {
                     return
                 }
 
-                val cleanedUnicode = stripControlChars(rawUnicode)
-                if (cleanedUnicode.isEmpty()) return
+                val font = text.font
+                val rawFontName = font?.name.orEmpty()
+                val strippedFontKey = FontMatcherEngine.stripSubsetPrefix(rawFontName).lowercase(Locale.ROOT)
+                val isLegacyRupee = font != null && isLegacyRupeeByFont.getOrPut(strippedFontKey) {
+                    PdfEmbeddedFontSupport.isLegacyRupeeFont(font)
+                }
+
+                val cleanedRaw = stripControlChars(rawUnicode)
+                if (cleanedRaw.isEmpty()) return
+                val cleanedUnicode = if (isLegacyRupee) {
+                    cleanedRaw.replace(PdfEmbeddedFontSupport.LEGACY_RUPEE_CHAR, PdfEmbeddedFontSupport.RUPEE_CHAR)
+                } else {
+                    cleanedRaw
+                }
 
                 val rawWidth = safeFinite(text.widthDirAdj, 0f).coerceAtLeast(0f)
                 val endX = x + rawWidth
@@ -210,9 +224,6 @@ object PdfTextInspector {
                 val hDir = safeFinite(text.heightDir, 0f)
                 val height = max(hDir, effectiveSize * 0.72f)
                 val widthOfSpace = safeFinite(text.widthOfSpace, effectiveSize * 0.28f)
-                val font = text.font
-                val rawFontName = font?.name.orEmpty()
-                val strippedFontKey = FontMatcherEngine.stripSubsetPrefix(rawFontName).lowercase(Locale.ROOT)
                 val colorArgb = try {
                     pdColorToArgb(gs?.nonStrokingColor)
                 } catch (_: Throwable) {
@@ -235,6 +246,7 @@ object PdfTextInspector {
                         strippedFontKey = strippedFontKey,
                         colorArgb = colorArgb,
                         drawOrder = drawCounter++,
+                        isLegacyRupee = isLegacyRupee,
                     ),
                 )
             }
@@ -248,9 +260,9 @@ object PdfTextInspector {
         if (captured.isEmpty()) return emptyList()
 
         val deduped = deduplicateGlyphs(captured)
-        val measuredFixedPitchByFont = computeMeasuredFixedPitchByFont(deduped)
+        val measuredFixedPitchByFont = computeMeasuredFixedPitchByFont(deduped, isLegacyRupeeByFont)
         val segments = clusterIntoSegments(deduped)
-        val mergedSegments = mergeAdjacentCompatibleSegments(segments)
+        val mergedSegments = mergeLeadingRupeeSegments(mergeAdjacentCompatibleSegments(segments))
 
         val rawRuns = mergedSegments.mapNotNull { seg ->
             buildTextRun(
@@ -313,11 +325,23 @@ object PdfTextInspector {
      * `PDFont` width probing) so proportional subset fonts with bogus `fixedPitch` descriptor
      * flags are not misclassified as monospace.
      */
-    private fun computeMeasuredFixedPitchByFont(glyphs: List<CapturedGlyph>): Map<String, Boolean> {
+    private fun computeMeasuredFixedPitchByFont(
+        glyphs: List<CapturedGlyph>,
+        isLegacyRupeeByFont: Map<String, Boolean>,
+    ): Map<String, Boolean> {
         val result = mutableMapOf<String, Boolean>()
         val byFont = glyphs.groupBy { it.strippedFontKey }
         for ((fontKey, fontGlyphs) in byFont) {
+            if (isLegacyRupeeByFont[fontKey] == true) {
+                result[fontKey] = false
+                continue
+            }
             val representativeFont = fontGlyphs.firstOrNull { it.font != null }?.font
+            val ttfFixedPitch = representativeFont?.let { PdfEmbeddedFontSupport.readTtfIsFixedPitch(it) }
+            if (ttfFixedPitch != null) {
+                result[fontKey] = ttfFixedPitch
+                continue
+            }
             val measured = measureIsFixedPitch(representativeFont, fontGlyphs)
             if (measured != null) {
                 result[fontKey] = measured
@@ -497,6 +521,65 @@ object PdfTextInspector {
         return merged
     }
 
+    /**
+     * Merges a standalone leading Rupee symbol (`₹`) segment (often emitted in a separate
+     * legacy Rupee-Foradian font like `RonBscRg`) with its immediately following amount/text
+     * segment on the same baseline, matching size ratio (<= 1.25), matching color, and small
+     * horizontal gap (< 1.0 * size). The amount font remains the primary font of the run.
+     */
+    private fun mergeLeadingRupeeSegments(segments: List<GlyphSegment>): List<GlyphSegment> {
+        if (segments.size <= 1) return segments
+        val sorted = segments.sortedWith(
+            compareBy<GlyphSegment> { it.rotationBucket }
+                .thenBy { (it.avgBaselineY / 1.5f).roundToInt() }
+                .thenBy { it.minX },
+        )
+
+        val consumed = BooleanArray(sorted.size)
+        for (i in sorted.indices) {
+            if (consumed[i]) continue
+            val rupeeSeg = sorted[i]
+            val rupeeText = assembleText(rupeeSeg.glyphs).trim()
+            if (rupeeText != PdfEmbeddedFontSupport.RUPEE_CHAR.toString()) continue
+
+            var bestIdx = -1
+            var bestGap = Float.MAX_VALUE
+            for (j in sorted.indices) {
+                if (i == j || consumed[j]) continue
+                val target = sorted[j]
+                if (target.rotationBucket != rupeeSeg.rotationBucket) continue
+                val minSize = min(rupeeSeg.avgFontSizePt, target.avgFontSizePt)
+                if (abs(target.avgBaselineY - rupeeSeg.avgBaselineY) > minSize * 0.25f) continue
+                if (sizeRatio(rupeeSeg.avgFontSizePt, target.avgFontSizePt) > 1.25f) continue
+                if (!colorsSimilar(rupeeSeg.colorArgb, target.colorArgb)) continue
+
+                val gap = target.minX - rupeeSeg.maxX
+                if (gap < -minSize * 0.25f || gap >= minSize * 1.0f) continue
+
+                val targetText = assembleText(target.glyphs).trim()
+                if (targetText.isEmpty() || targetText.startsWith(PdfEmbeddedFontSupport.RUPEE_CHAR)) continue
+
+                if (gap < bestGap) {
+                    bestGap = gap
+                    bestIdx = j
+                }
+            }
+
+            if (bestIdx >= 0) {
+                val target = sorted[bestIdx]
+                // Prepend the ₹ glyph(s) before the amount so reading order is "₹ 1418.36"
+                target.glyphs.addAll(0, rupeeSeg.glyphs)
+                target.minX = min(target.minX, rupeeSeg.minX)
+                target.maxX = max(target.maxX, rupeeSeg.maxX)
+                target.baselineSum += rupeeSeg.baselineSum
+                target.fontSizeSum += rupeeSeg.fontSizeSum
+                consumed[i] = true
+            }
+        }
+
+        return sorted.filterIndexed { idx, _ -> !consumed[idx] }
+    }
+
     private fun buildTextRun(
         segment: GlyphSegment,
         pageIndex: Int,
@@ -520,13 +603,20 @@ object PdfTextInspector {
 
         val pdfTop = safeFinite(pageHeight - minTopDown, pageHeight).coerceIn(0f, pageHeight)
         val pdfBottom = safeFinite(pageHeight - maxTopDown, 0f).coerceIn(0f, pageHeight)
-        val baselineY = safeFinite(pageHeight - segment.avgBaselineY, pdfBottom).coerceIn(0f, pageHeight)
+        val nonRupeeGlyphs = glyphs.filter { !it.isLegacyRupee }
+        val metricGlyphs = nonRupeeGlyphs.ifEmpty { glyphs }
+        val avgMetricBaseline = metricGlyphs.sumOf { it.baselineY.toDouble() }.toFloat() / metricGlyphs.size
+        val avgMetricSize = metricGlyphs.sumOf { it.fontSizePt.toDouble() }.toFloat() / metricGlyphs.size
+        val baselineY = safeFinite(pageHeight - avgMetricBaseline, pdfBottom).coerceIn(0f, pageHeight)
 
-        val primary = glyphs.firstOrNull { it.font != null } ?: glyphs.first()
+        // Prefer the amount/content font (e.g. Tondo-Bold) over a prepended legacy Rupee font (e.g. RonBscRg)
+        val primary = metricGlyphs.firstOrNull { it.font != null }
+            ?: glyphs.firstOrNull { it.font != null }
+            ?: glyphs.first()
         val font = primary.font
         val descriptor = font?.fontDescriptor
         val rawFontName = primary.rawFontName
-        val effectiveSize = safeFinite(segment.avgFontSizePt, 12f).coerceIn(4f, 144f)
+        val effectiveSize = safeFinite(avgMetricSize, 12f).coerceIn(4f, 144f)
         val rotationDeg = primary.rotationDeg
 
         val isSerif = descriptor?.isSerif == true
@@ -538,7 +628,7 @@ object PdfTextInspector {
             (descriptor?.fontWeight != null && descriptor.fontWeight.isFinite() && descriptor.fontWeight >= 600f)
         val weight = descriptor?.fontWeight?.takeIf { it.isFinite() && it > 0f }
 
-        val colorArgb = glyphs.groupingBy { it.colorArgb }.eachCount().maxByOrNull { it.value }?.key
+        val colorArgb = metricGlyphs.groupingBy { it.colorArgb }.eachCount().maxByOrNull { it.value }?.key
             ?: Color.BLACK
 
         val script = FontMatcherEngine.detectScript(

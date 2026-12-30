@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import androidx.compose.ui.geometry.Offset
@@ -49,6 +50,7 @@ import org.paperkit.core.pdf.InkAnnotationEdit
 import org.paperkit.core.pdf.PdfBoxInitializer
 import org.paperkit.core.pdf.PdfEditApplier
 import org.paperkit.core.pdf.PdfEditSession
+import org.paperkit.core.pdf.PdfEmbeddedFontSupport
 import org.paperkit.core.pdf.PdfPageOperations
 import org.paperkit.core.pdf.PdfPoint
 import org.paperkit.core.pdf.PdfRect
@@ -92,8 +94,11 @@ class PdfEditorViewModel(
     private var ocrJob: Job? = null
     private var thumbnailsJob: Job? = null
     private var searchCountJob: Job? = null
+    private var fontPrewarmJob: Job? = null
     private val pageRequestId = AtomicLong(0L)
     private val trackedTempFiles = Collections.synchronizedSet(mutableSetOf<String>())
+    private val trackedFontDirs = Collections.synchronizedSet(mutableSetOf<String>())
+    private val extractedMissingFonts = Collections.synchronizedSet(mutableSetOf<String>())
 
     private val _uiState = MutableStateFlow(PdfEditorUiState())
     val uiState: StateFlow<PdfEditorUiState> = _uiState.asStateFlow()
@@ -103,6 +108,9 @@ class PdfEditorViewModel(
 
     private val _thumbnails = MutableStateFlow<Map<Int, Bitmap>>(emptyMap())
     val thumbnails: StateFlow<Map<Int, Bitmap>> = _thumbnails.asStateFlow()
+
+    private val _embeddedTypefaces = MutableStateFlow<Map<String, Typeface>>(emptyMap())
+    val embeddedTypefaces: StateFlow<Map<String, Typeface>> = _embeddedTypefaces.asStateFlow()
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -121,6 +129,7 @@ class PdfEditorViewModel(
         loadPageJob?.cancel()
         ocrJob?.cancel()
         thumbnailsJob?.cancel()
+        fontPrewarmJob?.cancel()
         openPdfJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, isOcrRunning = false, progressMessage = "Opening PDF…") }
             var createdWorkFile: File? = null
@@ -145,6 +154,8 @@ class PdfEditorViewModel(
                 editSession = PdfEditSession(sourcePdfPath = workFile.absolutePath)
                 _thumbnails.value = emptyMap()
                 _pageBitmap.value = null
+                _embeddedTypefaces.value = emptyMap()
+                extractedMissingFonts.clear()
                 _uiState.update {
                     PdfEditorUiState(
                         sourceFilePath = workFile.absolutePath,
@@ -247,6 +258,7 @@ class PdfEditorViewModel(
                 }
                 _pageBitmap.value = bmp
                 recomputeSearchMatchCount()
+                prewarmEmbeddedFontsForPage(pageIndex, nativeRuns)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
@@ -298,6 +310,23 @@ class PdfEditorViewModel(
 
     fun dismissExitConfirmDialog() {
         _uiState.update { it.copy(showExitConfirmDialog = false) }
+    }
+
+    fun discardAndExit(onExit: () -> Unit) {
+        editSession.clearAll()
+        _uiState.update {
+            it.copy(
+                edits = emptyList(),
+                canUndo = false,
+                canRedo = false,
+                isDirty = false,
+                showExitConfirmDialog = false,
+                activeTextSheet = null,
+                draftTextSheetBeforeMatch = null,
+                isMatchingAnotherLine = false,
+            )
+        }
+        onExit()
     }
 
     fun runOcrOnCurrentPage(option: OcrScriptOption = _uiState.value.selectedOcrOption) {
@@ -387,6 +416,9 @@ class PdfEditorViewModel(
     fun onNativeRunTapped(run: PdfTextRun) {
         val state = _uiState.value
         if (state.isMatchingAnotherLine) {
+            val cleanName = stripSubsetPrefix(run.rawFontName)
+            val hasEmbedded = _embeddedTypefaces.value.containsKey(cleanName) ||
+                _embeddedTypefaces.value.containsKey(run.rawFontName)
             val sampled = StyleTemplate(
                 fontMatchId = run.fontMatch.matchedFont.id,
                 fontSizePt = run.effectiveFontSizePt,
@@ -394,7 +426,8 @@ class PdfEditorViewModel(
                 isItalic = run.isItalic,
                 textColorArgb = run.colorArgb,
                 horizontalScale = run.fontMatch.horizontalScale,
-                sourceLabel = run.fontMatch.matchedFont.displayName,
+                sourceLabel = if (hasEmbedded) cleanName else run.fontMatch.matchedFont.displayName,
+                rawFontName = run.rawFontName,
             )
             applySampledStyleAndRestoreDraft(sampled, "Sampled style: ${sampled.sourceLabel} · ${"%.1f".format(sampled.fontSizePt)} pt")
             return
@@ -402,7 +435,21 @@ class PdfEditorViewModel(
 
         viewModelScope.launch {
             val bgEstimate = sampleBackgroundForPdfRect(run.bounds, state.pageWidthPt, state.pageHeightPt)
+            val embeddedTf = ensureEmbeddedTypeface(run.pageIndex, run.rawFontName)
+            val cleanFontName = stripSubsetPrefix(run.rawFontName)
+            val initialBgMode = if (bgEstimate.second > 225.0) {
+                BackgroundRemovalMode.OPENCV_INPAINT
+            } else {
+                BackgroundRemovalMode.SOLID_SAMPLE
+            }
             val sampled = state.sampledStyle
+            val sampledChangesFont = sampled != null && (
+                if (embeddedTf != null && sampled.rawFontName != null) {
+                    stripSubsetPrefix(sampled.rawFontName) != cleanFontName
+                } else {
+                    sampled.fontMatchId != run.fontMatch.matchedFont.id
+                }
+            )
             val activeSheet = TextMatchEditorState(
                 isAddNewMode = false,
                 isOcrBlock = false,
@@ -417,16 +464,25 @@ class PdfEditorViewModel(
                 isItalic = sampled?.isItalic ?: run.isItalic,
                 textColorArgb = sampled?.textColorArgb ?: run.colorArgb,
                 backgroundColorArgb = bgEstimate.first,
-                backgroundMode = if (bgEstimate.second > 225.0) {
-                    BackgroundRemovalMode.OPENCV_INPAINT
-                } else {
-                    BackgroundRemovalMode.SOLID_SAMPLE
-                },
+                backgroundMode = initialBgMode,
                 horizontalScale = sampled?.horizontalScale ?: run.fontMatch.horizontalScale,
                 letterSpacingPt = sampled?.letterSpacingPt ?: 0f,
                 rotationDegrees = run.rotationDegrees,
                 backgroundVariance = bgEstimate.second,
                 styleSourceLabel = sampled?.sourceLabel,
+                originalFontName = run.rawFontName,
+                embeddedFontDisplayName = cleanFontName.takeIf { embeddedTf != null },
+                hasEmbeddedOriginalFont = embeddedTf != null,
+                isFontFamilyManuallyChanged = sampledChangesFont,
+                originalFontSizePt = run.effectiveFontSizePt,
+                originalIsBold = run.isBold,
+                originalIsItalic = run.isItalic,
+                originalTextColorArgb = run.colorArgb,
+                originalHorizontalScale = run.fontMatch.horizontalScale,
+                originalLetterSpacingPt = 0f,
+                originalAlignment = EditorTextAlignment.LEFT,
+                originalBackgroundMode = initialBgMode,
+                originalSelectedFontId = run.fontMatch.matchedFont.id,
             )
             _uiState.update { it.copy(activeTextSheet = activeSheet) }
         }
@@ -455,6 +511,11 @@ class PdfEditorViewModel(
                 return@launch
             }
 
+            val initialBgMode = if (bgVar > 225.0) {
+                BackgroundRemovalMode.OPENCV_INPAINT
+            } else {
+                BackgroundRemovalMode.SOLID_SAMPLE
+            }
             val sampled = state.sampledStyle
             val activeSheet = TextMatchEditorState(
                 isAddNewMode = false,
@@ -470,15 +531,21 @@ class PdfEditorViewModel(
                 isItalic = sampled?.isItalic ?: match.isItalic,
                 textColorArgb = sampled?.textColorArgb ?: inkColor,
                 backgroundColorArgb = bgColor,
-                backgroundMode = if (bgVar > 225.0) {
-                    BackgroundRemovalMode.OPENCV_INPAINT
-                } else {
-                    BackgroundRemovalMode.SOLID_SAMPLE
-                },
+                backgroundMode = initialBgMode,
                 horizontalScale = sampled?.horizontalScale ?: match.horizontalScale,
                 letterSpacingPt = sampled?.letterSpacingPt ?: 0f,
                 backgroundVariance = bgVar,
                 styleSourceLabel = sampled?.sourceLabel,
+                isFontFamilyManuallyChanged = sampled != null && sampled.fontMatchId != match.matchedFont.id,
+                originalFontSizePt = estimatedSizePt,
+                originalIsBold = match.isBold,
+                originalIsItalic = match.isItalic,
+                originalTextColorArgb = inkColor,
+                originalHorizontalScale = match.horizontalScale,
+                originalLetterSpacingPt = 0f,
+                originalAlignment = EditorTextAlignment.LEFT,
+                originalBackgroundMode = initialBgMode,
+                originalSelectedFontId = match.matchedFont.id,
             )
             _uiState.update { it.copy(activeTextSheet = activeSheet) }
         }
@@ -487,6 +554,17 @@ class PdfEditorViewModel(
     private fun applySampledStyleAndRestoreDraft(sampled: StyleTemplate, message: String) {
         _uiState.update { cur ->
             val draft = cur.draftTextSheetBeforeMatch
+            val draftOriginalFont = draft?.originalFontName
+            val sampledRawFont = sampled.rawFontName
+            val fontActuallyDiffers = draft != null && if (
+                draft.hasEmbeddedOriginalFont &&
+                !draftOriginalFont.isNullOrBlank() &&
+                !sampledRawFont.isNullOrBlank()
+            ) {
+                stripSubsetPrefix(sampledRawFont) != stripSubsetPrefix(draftOriginalFont)
+            } else {
+                sampled.fontMatchId != draft.originalSelectedFontId
+            }
             val restored = draft?.copy(
                 selectedFontId = sampled.fontMatchId,
                 fontSizePt = sampled.fontSizePt,
@@ -497,6 +575,7 @@ class PdfEditorViewModel(
                 letterSpacingPt = sampled.letterSpacingPt,
                 styleSourceLabel = sampled.sourceLabel,
                 isManuallyAdjusted = false,
+                isFontFamilyManuallyChanged = fontActuallyDiffers,
             )
             cur.copy(
                 isMatchingAnotherLine = false,
@@ -582,6 +661,10 @@ class PdfEditorViewModel(
 
     fun confirmTextSheet() {
         val sheet = _uiState.value.activeTextSheet ?: return
+        if (!sheet.isAddNewMode && isNoOpReplaceEdit(sheet)) {
+            _uiState.update { it.copy(activeTextSheet = null, draftTextSheetBeforeMatch = null) }
+            return
+        }
         val newText = sheet.replacementText
         val script = FontMatcherEngine.detectScript(newText)
         val wantsShaping = script.requiresComplexShaping || sheet.useVectorOutlineApi31
@@ -638,6 +721,8 @@ class PdfEditorViewModel(
                         letterSpacingPt = sheet.letterSpacingPt,
                         alignment = pdfAlignment,
                         inpaintedPatchPath = patchFile?.absolutePath,
+                        originalFontName = sheet.originalFontName,
+                        useOriginalPdfFont = !sheet.isFontFamilyManuallyChanged,
                     ),
                 )
             }
@@ -966,6 +1051,8 @@ class PdfEditorViewModel(
                                         widthScale = run.fontMatch.horizontalScale,
                                         rotationDegrees = run.rotationDegrees,
                                         useComplexShaping = script.requiresComplexShaping,
+                                        originalFontName = run.rawFontName,
+                                        useOriginalPdfFont = true,
                                     ),
                                 )
                                 run.copy(text = updated)
@@ -999,6 +1086,8 @@ class PdfEditorViewModel(
                                         isBold = match.isBold,
                                         isItalic = match.isItalic,
                                         useComplexShaping = script.requiresComplexShaping,
+                                        originalFontName = null,
+                                        useOriginalPdfFont = false,
                                     ),
                                 )
                                 line.copy(text = updated)
@@ -1210,6 +1299,8 @@ class PdfEditorViewModel(
                 trackedTempFiles.add(nextFile.absolutePath)
 
                 editSession = PdfEditSession(sourcePdfPath = nextFile.absolutePath)
+                _embeddedTypefaces.value = emptyMap()
+                extractedMissingFonts.clear()
                 val safePage = _uiState.value.currentPageIndex.coerceIn(0, (newCount - 1).coerceAtLeast(0))
                 _uiState.update {
                     it.copy(
@@ -1251,7 +1342,7 @@ class PdfEditorViewModel(
 
     // ---- Export / Save ----
 
-    fun exportPdf() {
+    fun exportPdf(onSaved: (() -> Unit)? = null) {
         val state = _uiState.value
         val srcPath = state.sourceFilePath ?: return
         viewModelScope.launch {
@@ -1302,10 +1393,11 @@ class PdfEditorViewModel(
                         isDirty = snapshot.isDirty,
                         isExporting = false,
                         progressMessage = null,
-                        exportedInfo = info,
+                        exportedInfo = if (onSaved == null) info else null,
                         snackbarMessage = "Exported ${info.fileName}",
                     )
                 }
+                onSaved?.invoke()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
@@ -1543,6 +1635,64 @@ class PdfEditorViewModel(
         }
     }
 
+    private fun stripSubsetPrefix(rawFontName: String): String =
+        if (rawFontName.length > 7 && rawFontName[6] == '+' && rawFontName.substring(0, 6).all { it in 'A'..'Z' }) {
+            rawFontName.substring(7)
+        } else {
+            rawFontName
+        }
+
+    private fun prewarmEmbeddedFontsForPage(pageIndex: Int, runs: List<PdfTextRun>) {
+        val uniqueNames = runs.map { it.rawFontName }.filter { it.isNotBlank() }.distinct()
+        if (uniqueNames.isEmpty()) return
+        fontPrewarmJob?.cancel()
+        fontPrewarmJob = viewModelScope.launch {
+            for (name in uniqueNames) {
+                currentCoroutineContext().ensureActive()
+                ensureEmbeddedTypeface(pageIndex, name)
+            }
+        }
+    }
+
+    private suspend fun ensureEmbeddedTypeface(
+        pageIndex: Int,
+        rawFontName: String?,
+    ): Typeface? {
+        if (rawFontName.isNullOrBlank()) return null
+        val cleanName = stripSubsetPrefix(rawFontName)
+        val existing = _embeddedTypefaces.value[cleanName] ?: _embeddedTypefaces.value[rawFontName]
+        if (existing != null) return existing
+        val srcPath = _uiState.value.sourceFilePath ?: return null
+        val missingKey = "$pageIndex:$cleanName"
+        if (missingKey in extractedMissingFonts) return null
+
+        val pdfFile = File(srcPath)
+        val loaded = withContext(Dispatchers.IO) {
+            if (!pdfFile.exists()) return@withContext null
+            val outDir = File(appContext.cacheDir, "embedded_fonts/${pdfFile.nameWithoutExtension}").apply { mkdirs() }
+            trackedFontDirs.add(outDir.absolutePath)
+            val fontFile = runCatching {
+                PdfEmbeddedFontSupport.extractEmbeddedFontFile(
+                    pdfFile = pdfFile,
+                    pageIndex = pageIndex,
+                    fontBaseName = cleanName,
+                    outputDir = outDir,
+                )
+            }.getOrNull() ?: return@withContext null
+            runCatching { Typeface.createFromFile(fontFile) }.getOrNull()
+        }
+
+        if (loaded == null) {
+            extractedMissingFonts.add(missingKey)
+            return null
+        }
+
+        _embeddedTypefaces.update { cur ->
+            cur + (rawFontName to loaded) + (cleanName to loaded)
+        }
+        return loaded
+    }
+
     private fun deleteTempFileAsync(path: String) {
         trackedTempFiles.remove(path)
         viewModelScope.launch(Dispatchers.IO) {
@@ -1557,9 +1707,15 @@ class PdfEditorViewModel(
         ocrJob?.cancel()
         thumbnailsJob?.cancel()
         searchCountJob?.cancel()
+        fontPrewarmJob?.cancel()
         val filesToDelete = synchronized(trackedTempFiles) {
             val copy = trackedTempFiles.toList()
             trackedTempFiles.clear()
+            copy
+        }
+        val fontDirsToDelete = synchronized(trackedFontDirs) {
+            val copy = trackedFontDirs.toList()
+            trackedFontDirs.clear()
             copy
         }
         Thread {
@@ -1567,6 +1723,9 @@ class PdfEditorViewModel(
             runCatching { rendererPool.close() }
             filesToDelete.forEach { path ->
                 runCatching { File(path).delete() }
+            }
+            fontDirsToDelete.forEach { dirPath ->
+                runCatching { File(dirPath).deleteRecursively() }
             }
         }.apply {
             isDaemon = true

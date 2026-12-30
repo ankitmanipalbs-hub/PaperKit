@@ -1,5 +1,6 @@
 package org.paperkit.feature.pdfeditor
 
+import android.graphics.Typeface
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -44,6 +45,7 @@ import androidx.compose.material3.FilledIconToggleButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -73,6 +75,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -103,6 +106,7 @@ fun TextMatchEditSheet(
     onMatchAnotherLine: () -> Unit,
     onApply: () -> Unit,
     onDismiss: () -> Unit,
+    embeddedTypeface: Typeface? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var fineTuneExpanded by remember { mutableStateOf(false) }
@@ -112,6 +116,19 @@ fun TextMatchEditSheet(
     }
     val replacementScript = remember(state.replacementText) {
         if (state.replacementText.isNotBlank()) FontMatcherEngine.detectScript(state.replacementText) else state.fontMatch.script
+    }
+    val preservingOriginalFont =
+        !state.isAddNewMode &&
+            !state.isOcrBlock &&
+            state.hasEmbeddedOriginalFont &&
+            !state.isFontFamilyManuallyChanged &&
+            !state.embeddedFontDisplayName.isNullOrBlank()
+    val previewFontFamily = remember(embeddedTypeface, preservingOriginalFont) {
+        if (preservingOriginalFont && embeddedTypeface != null) {
+            FontFamily(embeddedTypeface)
+        } else {
+            null
+        }
     }
 
     ModalBottomSheet(
@@ -167,7 +184,11 @@ fun TextMatchEditSheet(
                         )
                         Text(
                             text = state.originalText,
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = if (previewFontFamily != null) {
+                                MaterialTheme.typography.bodyMedium.copy(fontFamily = previewFontFamily)
+                            } else {
+                                MaterialTheme.typography.bodyMedium
+                            },
                         )
                     }
                 }
@@ -204,12 +225,17 @@ fun TextMatchEditSheet(
                 },
                 label = { Text(if (state.isAddNewMode) "Text to insert" else "Replacement text") },
                 placeholder = { Text("Type English, हिन्दी, தமிழ், తెలుగు, বাংলা…") },
+                textStyle = if (previewFontFamily != null) {
+                    LocalTextStyle.current.copy(fontFamily = previewFontFamily)
+                } else {
+                    LocalTextStyle.current
+                },
                 minLines = 2,
                 maxLines = 5,
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            // Style Match Card (reflects sampledStyle and manual Fine-Tune overrides)
+            // Style Match Card (reflects preserved embedded PDF font, sampledStyle, and manual overrides)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
@@ -237,6 +263,8 @@ fun TextMatchEditSheet(
                             )
                             Text(
                                 text = when {
+                                    preservingOriginalFont && state.isManuallyAdjusted -> "Original PDF Font · Adjusted"
+                                    preservingOriginalFont -> "Original PDF Font"
                                     state.isManuallyAdjusted -> "Custom Typography"
                                     state.styleSourceLabel != null -> "Sampled Line Style"
                                     else -> "Auto-Matched Style"
@@ -251,6 +279,7 @@ fun TextMatchEditSheet(
                         ) {
                             Text(
                                 text = when {
+                                    preservingOriginalFont -> "Exact match"
                                     state.isManuallyAdjusted -> "Fine-tuned"
                                     state.styleSourceLabel != null -> "Sampled"
                                     else -> "${(state.fontMatch.confidence * 100).toInt()}% match"
@@ -274,7 +303,11 @@ fun TextMatchEditSheet(
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "${selectedDescriptor.displayName} · ${String.format(Locale.US, "%.1f pt", state.fontSizePt)}",
+                                text = if (preservingOriginalFont) {
+                                    "Original PDF Font: ${state.embeddedFontDisplayName} · ${String.format(Locale.US, "%.1f pt", state.fontSizePt)}"
+                                } else {
+                                    "${selectedDescriptor.displayName} · ${String.format(Locale.US, "%.1f pt", state.fontSizePt)}"
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
@@ -294,6 +327,10 @@ fun TextMatchEditSheet(
                     }
 
                     val explanationText = when {
+                        preservingOriginalFont && state.isManuallyAdjusted ->
+                            "Preserving '${state.embeddedFontDisplayName}' with your typography adjustments."
+                        preservingOriginalFont ->
+                            "Original PDF Font: ${state.embeddedFontDisplayName} (exact match). Missing symbols (such as ₹) use fallback rendering."
                         state.isManuallyAdjusted -> "Manual overrides applied in Fine-Tune Typography."
                         state.styleSourceLabel != null -> "Copied style from: ${state.styleSourceLabel}."
                         else -> state.fontMatch.reason
@@ -354,6 +391,22 @@ fun TextMatchEditSheet(
                 ) {
                     // Font picker grouped by script
                     Text("Font Family (Grouped by Script)", style = MaterialTheme.typography.labelLarge)
+                    if (!state.isAddNewMode && !state.isOcrBlock && state.hasEmbeddedOriginalFont && !state.embeddedFontDisplayName.isNullOrBlank()) {
+                        FilterChip(
+                            selected = preservingOriginalFont,
+                            onClick = {
+                                onUpdate {
+                                    it.copy(
+                                        selectedFontId = it.originalSelectedFontId,
+                                        isBold = it.originalIsBold,
+                                        isItalic = it.originalIsItalic,
+                                        isFontFamilyManuallyChanged = false,
+                                    )
+                                }
+                            },
+                            label = { Text("Original PDF Font: ${state.embeddedFontDisplayName}") },
+                        )
+                    }
                     fontsByScript.forEach { (script, fonts) ->
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
@@ -369,7 +422,7 @@ fun TextMatchEditSheet(
                             ) {
                                 fonts.forEach { font ->
                                     FilterChip(
-                                        selected = state.selectedFontId == font.id,
+                                        selected = !preservingOriginalFont && state.selectedFontId == font.id,
                                         onClick = {
                                             onUpdate {
                                                 it.copy(
@@ -377,6 +430,7 @@ fun TextMatchEditSheet(
                                                     isBold = font.isBold,
                                                     isItalic = font.isItalic,
                                                     isManuallyAdjusted = true,
+                                                    isFontFamilyManuallyChanged = true,
                                                 )
                                             }
                                         },

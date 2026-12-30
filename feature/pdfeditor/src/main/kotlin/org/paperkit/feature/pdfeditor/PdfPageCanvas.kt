@@ -94,6 +94,7 @@ fun PdfPageCanvas(
     modifier: Modifier = Modifier,
     pageIndex: Int = 0,
     selectedBounds: PdfRect? = null,
+    embeddedTypefaces: Map<String, Typeface> = emptyMap(),
 ) {
     val activeStroke = remember { mutableStateListOf<Offset>() }
     var dragStart by remember { mutableStateOf<Offset?>(null) }
@@ -419,7 +420,13 @@ fun PdfPageCanvas(
                                             val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                                                 color = 0xFF000000.toInt() or edit.textColorArgb
                                                 textSize = (edit.fontSizePt * sy).coerceAtLeast(6f)
-                                                typeface = resolvePreviewTypeface(
+                                                val exactEmbedded = if (edit.useOriginalPdfFont && !edit.originalFontName.isNullOrBlank()) {
+                                                    val raw = edit.originalFontName!!
+                                                    embeddedTypefaces[raw] ?: embeddedTypefaces[raw.substringAfter('+')]
+                                                } else {
+                                                    null
+                                                }
+                                                typeface = exactEmbedded ?: resolvePreviewTypeface(
                                                     fontMatchId = edit.fontMatchId,
                                                     isBold = edit.isBold,
                                                     isItalic = edit.isItalic,

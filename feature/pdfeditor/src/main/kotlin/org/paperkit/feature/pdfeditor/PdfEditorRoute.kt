@@ -107,9 +107,9 @@ fun PdfEditorRoute(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val pageBitmap by viewModel.pageBitmap.collectAsStateWithLifecycle()
     val thumbnails by viewModel.thumbnails.collectAsStateWithLifecycle()
+    val embeddedTypefaces by viewModel.embeddedTypefaces.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var showOverflowMenu by remember { mutableStateOf(false) }
-    var isExiting by remember { mutableStateOf(false) }
     val isDark = isSystemInDarkTheme()
 
     val openPdfLauncher = rememberLauncherForActivityResult(
@@ -140,30 +140,42 @@ fun PdfEditorRoute(
         viewModel.consumeSnackbar()
     }
 
-    val exitCleanly: () -> Unit = {
-        if (!isExiting) {
-            isExiting = true
-            onBack()
+    // TopBar ← closes any open dialog/sheet/menu first, then confirms if dirty,
+    // or returns immediately to Home when clean (never forcing an extra tap for toolMode).
+    val handleTopBarBack: () -> Unit = {
+        when {
+            showOverflowMenu -> showOverflowMenu = false
+            state.showExitConfirmDialog -> viewModel.dismissExitConfirmDialog()
+            state.missingOcrPackMessage != null -> viewModel.dismissMissingOcrPackDialog()
+            state.exportedInfo != null -> viewModel.dismissExportDialog()
+            state.showOcrPicker -> viewModel.closeOcrPicker()
+            state.showSearchReplace -> viewModel.closeSearchReplace()
+            state.showSignaturePad -> viewModel.closeSignaturePad()
+            state.showPageManager -> viewModel.closePageManager()
+            state.activeTextSheet != null -> viewModel.dismissTextSheet()
+            state.isDirty -> viewModel.showExitConfirmDialog()
+            else -> onBack()
         }
     }
 
-    val hasBackIntercept = isExiting ||
+    // System Back steps out of menus, dialogs, sheets, match-mode, and non-default toolMode,
+    // then prompts if dirty, or pops cleanly to Home via NavHost's safeNavigateBack.
+    val hasSystemBackIntercept =
         showOverflowMenu ||
-        state.showExitConfirmDialog ||
-        state.missingOcrPackMessage != null ||
-        state.exportedInfo != null ||
-        state.showOcrPicker ||
-        state.showSearchReplace ||
-        state.showSignaturePad ||
-        state.showPageManager ||
-        state.activeTextSheet != null ||
-        state.isMatchingAnotherLine ||
-        state.toolMode != EditorToolMode.SELECT_MATCH ||
-        state.isDirty
+            state.showExitConfirmDialog ||
+            state.missingOcrPackMessage != null ||
+            state.exportedInfo != null ||
+            state.showOcrPicker ||
+            state.showSearchReplace ||
+            state.showSignaturePad ||
+            state.showPageManager ||
+            state.activeTextSheet != null ||
+            state.isMatchingAnotherLine ||
+            state.toolMode != EditorToolMode.SELECT_MATCH ||
+            state.isDirty
 
-    val handleBack: () -> Unit = {
+    val handleSystemBack: () -> Unit = {
         when {
-            isExiting -> Unit
             showOverflowMenu -> showOverflowMenu = false
             state.showExitConfirmDialog -> viewModel.dismissExitConfirmDialog()
             state.missingOcrPackMessage != null -> viewModel.dismissMissingOcrPackDialog()
@@ -176,12 +188,12 @@ fun PdfEditorRoute(
             state.isMatchingAnotherLine -> viewModel.cancelMatchAnotherLine()
             state.toolMode != EditorToolMode.SELECT_MATCH -> viewModel.selectToolMode(EditorToolMode.SELECT_MATCH)
             state.isDirty -> viewModel.showExitConfirmDialog()
-            else -> exitCleanly()
+            else -> onBack()
         }
     }
 
-    BackHandler(enabled = hasBackIntercept) {
-        handleBack()
+    BackHandler(enabled = hasSystemBackIntercept) {
+        handleSystemBack()
     }
 
     Scaffold(
@@ -197,7 +209,7 @@ fun PdfEditorRoute(
                     } else {
                         "Multilingual offline PDF editor"
                     },
-                    onBack = handleBack,
+                    onBack = handleTopBarBack,
                     actions = {
                     if (state.hasDocument) {
                         IconButton(
@@ -473,6 +485,7 @@ fun PdfEditorRoute(
                             inkColorArgb = state.inkColorArgb,
                             highlightColorArgb = state.highlightColorArgb,
                             selectedBounds = state.activeTextSheet?.takeIf { !it.isAddNewMode }?.bounds,
+                            embeddedTypefaces = embeddedTypefaces,
                             onNativeRunTap = viewModel::onNativeRunTapped,
                             onOcrLineTap = viewModel::onOcrLineTapped,
                             onAddTextTap = viewModel::onCanvasTapForAddText,
@@ -556,44 +569,72 @@ fun PdfEditorRoute(
         )
     }
 
-    // Unsaved edits exit confirmation
+    // Unsaved edits exit confirmation with 3 clear choices
     if (state.showExitConfirmDialog) {
-        AlertDialog(
-            onDismissRequest = viewModel::dismissExitConfirmDialog,
-            title = { Text("Unsaved edits") },
-            text = { Text("You have ${state.edits.size} unsaved edit${if (state.edits.size == 1) "" else "s"}. Discard changes and exit?") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        viewModel.dismissExitConfirmDialog()
-                        exitCleanly()
-                    },
+        Dialog(onDismissRequest = viewModel::dismissExitConfirmDialog) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 6.dp,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text("Discard & Exit", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = viewModel::dismissExitConfirmDialog) {
-                        Text("Cancel")
-                    }
-                    Button(
-                        onClick = {
-                            viewModel.dismissExitConfirmDialog()
-                            viewModel.exportPdf()
-                        },
+                    Text(
+                        text = "Unsaved edits",
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                    Text(
+                        text = "You have ${state.edits.size} unsaved edit${if (state.edits.size == 1) "" else "s"}. Save before returning home, discard changes, or cancel.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("Export")
+                        Button(
+                            onClick = {
+                                viewModel.dismissExitConfirmDialog()
+                                viewModel.exportPdf(onSaved = onBack)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Save & Exit")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.discardAndExit(onExit = onBack)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Discard & Exit", color = MaterialTheme.colorScheme.error)
+                        }
+                        TextButton(
+                            onClick = viewModel::dismissExitConfirmDialog,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Cancel")
+                        }
                     }
                 }
-            },
-        )
+            }
+        }
     }
 
     // Text Match & Edit Sheet
     val textSheet = state.activeTextSheet
     if (textSheet != null) {
         val groupedFonts = remember { viewModel.getFontCatalogGrouped() }
+        val sheetEmbeddedTypeface = remember(textSheet.originalFontName, embeddedTypefaces) {
+            val raw = textSheet.originalFontName
+            if (raw.isNullOrBlank()) null else (embeddedTypefaces[raw] ?: embeddedTypefaces[raw.substringAfter('+')])
+        }
         TextMatchEditSheet(
             state = textSheet,
             fontsByScript = groupedFonts,
@@ -601,6 +642,7 @@ fun PdfEditorRoute(
             onMatchAnotherLine = viewModel::startMatchAnotherLine,
             onApply = viewModel::confirmTextSheet,
             onDismiss = viewModel::dismissTextSheet,
+            embeddedTypeface = sheetEmbeddedTypeface,
         )
     }
 

@@ -88,6 +88,16 @@ data class ReplaceTextEdit(
      * restoration and replacement text remain a single atomic undoable edit.
      */
     val inpaintedPatchPath: String? = null,
+    /**
+     * Raw font name from the source PDF run (e.g. `Tondo-Bold` or `ABCDEF+Tondo-Bold`)
+     * so [PdfEditApplier] can reuse the exact embedded font and legacy Rupee font.
+     */
+    val originalFontName: String? = null,
+    /**
+     * When true (default), [PdfEditApplier] prefers the original embedded PDF font
+     * (plus embedded legacy Rupee font for `₹`) before falling back to substitute fonts.
+     */
+    val useOriginalPdfFont: Boolean = true,
 ) : PdfEdit
 
 data class AddTextEdit(

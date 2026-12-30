@@ -8,6 +8,7 @@ import org.paperkit.core.pdf.PdfPoint
 import org.paperkit.core.pdf.PdfRect
 import org.paperkit.core.pdf.PdfTextRun
 import java.util.UUID
+import kotlin.math.abs
 
 enum class EditorToolMode(val label: String) {
     SELECT_MATCH("Select & Match"),
@@ -59,6 +60,7 @@ data class StyleTemplate(
     val horizontalScale: Float,
     val letterSpacingPt: Float = 0f,
     val sourceLabel: String,
+    val rawFontName: String? = null,
 )
 
 data class TextMatchEditorState(
@@ -85,7 +87,39 @@ data class TextMatchEditorState(
     val backgroundVariance: Double = 0.0,
     val styleSourceLabel: String? = null,
     val isManuallyAdjusted: Boolean = false,
+    val originalFontName: String? = null,
+    val embeddedFontDisplayName: String? = null,
+    val hasEmbeddedOriginalFont: Boolean = false,
+    val isFontFamilyManuallyChanged: Boolean = false,
+    val originalFontSizePt: Float = fontSizePt,
+    val originalIsBold: Boolean = isBold,
+    val originalIsItalic: Boolean = isItalic,
+    val originalTextColorArgb: Int = textColorArgb,
+    val originalHorizontalScale: Float = horizontalScale,
+    val originalLetterSpacingPt: Float = letterSpacingPt,
+    val originalAlignment: EditorTextAlignment = alignment,
+    val originalBackgroundMode: BackgroundRemovalMode = backgroundMode,
+    val originalSelectedFontId: String = selectedFontId,
 )
+
+/**
+ * Returns true when confirming a replace-text sheet would not change text, style,
+ * font selection, shaping mode, or background removal mode relative to the original run.
+ */
+fun isNoOpReplaceEdit(sheet: TextMatchEditorState): Boolean {
+    if (sheet.isAddNewMode) return false
+    return sheet.replacementText == sheet.originalText &&
+        abs(sheet.fontSizePt - sheet.originalFontSizePt) < 0.01f &&
+        sheet.isBold == sheet.originalIsBold &&
+        sheet.isItalic == sheet.originalIsItalic &&
+        sheet.textColorArgb == sheet.originalTextColorArgb &&
+        abs(sheet.horizontalScale - sheet.originalHorizontalScale) < 0.005f &&
+        abs(sheet.letterSpacingPt - sheet.originalLetterSpacingPt) < 0.005f &&
+        sheet.alignment == sheet.originalAlignment &&
+        sheet.backgroundMode == sheet.originalBackgroundMode &&
+        !sheet.useVectorOutlineApi31 &&
+        !sheet.isFontFamilyManuallyChanged
+}
 
 data class ExportedPdfInfo(
     val filePath: String,

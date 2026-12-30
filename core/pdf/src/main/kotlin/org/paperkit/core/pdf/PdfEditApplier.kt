@@ -3,6 +3,7 @@ package org.paperkit.core.pdf
 import android.graphics.Color
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.font.PDFont
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
@@ -79,7 +80,7 @@ class PdfEditApplier(
                         for (edit in pageEdits) {
                             ctx.ensureActive()
                             when (edit) {
-                                is ReplaceTextEdit -> applyReplaceText(doc, stream, edit, indicPatchDpi, fontCache)
+                                is ReplaceTextEdit -> applyReplaceText(doc, page, stream, edit, indicPatchDpi, fontCache)
                                 is AddTextEdit -> applyAddText(doc, stream, edit, indicPatchDpi, fontCache)
                                 is AddImageEdit -> applyAddImage(doc, stream, edit)
                                 is InkAnnotationEdit -> applyInk(stream, edit)
@@ -106,6 +107,7 @@ class PdfEditApplier(
 
     private fun applyReplaceText(
         doc: PDDocument,
+        page: PDPage,
         stream: PDPageContentStream,
         edit: ReplaceTextEdit,
         indicPatchDpi: Int,
@@ -154,6 +156,21 @@ class PdfEditApplier(
         val needsShaping = edit.useComplexShaping || script.requiresComplexShaping
         val safeScale = edit.widthScale.takeIf { it.isFinite() }?.coerceIn(0.60f, 1.50f) ?: 1f
         val safeSpacing = edit.letterSpacingPt.takeIf { it.isFinite() }?.coerceIn(-2f, 12f) ?: 0f
+        val safeFontSize = edit.fontSizePt.takeIf { it.isFinite() }?.coerceIn(4f, 144f) ?: 12f
+
+        // Prefer reusing the exact original embedded PDF font (plus embedded legacy Rupee font for ₹)
+        if (!needsShaping && edit.useOriginalPdfFont && !edit.originalFontName.isNullOrBlank()) {
+            val drewOriginal = tryDrawWithOriginalEmbeddedFonts(
+                page = page,
+                stream = stream,
+                edit = edit,
+                bounds = bounds,
+                safeFontSize = safeFontSize,
+                safeScale = safeScale,
+                safeSpacing = safeSpacing,
+            )
+            if (drewOriginal) return
+        }
 
         if (needsShaping) {
             // Pass TRANSPARENT background since the region was already restored above (avoids double opaque patch).
@@ -205,7 +222,6 @@ class PdfEditApplier(
             }
             if (drewShaped) return
         }
-        val safeFontSize = edit.fontSizePt.takeIf { it.isFinite() }?.coerceIn(4f, 144f) ?: 12f
         val alignedX = computeAlignedX(
             baseX = bounds.left,
             boxWidth = bounds.width,
@@ -231,6 +247,143 @@ class PdfEditApplier(
         drawTextSafely(stream, pdfFont, edit.newText)
         stream.endText()
         stream.restoreGraphicsState()
+    }
+
+    private data class EmbeddedTextSegment(
+        val font: PDFont,
+        val encodedText: String,
+    )
+
+    private data class TextRunChunk(
+        val text: String,
+        val isRupee: Boolean,
+    )
+
+    /**
+     * Attempts to draw [edit.newText] using the exact embedded PDF font matching
+     * [edit.originalFontName] (or its bold/italic embedded sibling when toggled),
+     * switching cleanly to the page's embedded legacy Rupee font (`RonBsc*`, byte `0x60`)
+     * for `₹` characters. Returns `false` if any character cannot be encoded identically.
+     */
+    private fun tryDrawWithOriginalEmbeddedFonts(
+        page: PDPage,
+        stream: PDPageContentStream,
+        edit: ReplaceTextEdit,
+        bounds: PdfRect,
+        safeFontSize: Float,
+        safeScale: Float,
+        safeSpacing: Float,
+    ): Boolean {
+        val originalName = edit.originalFontName ?: return false
+        val baseFont = PdfEmbeddedFontSupport.findEmbeddedFontByBaseName(page, originalName)
+        val resolvedTextFont: PDFont? = when {
+            baseFont == null -> null
+            PdfEmbeddedFontSupport.isLegacyRupeeFont(baseFont) -> null
+            !PdfEmbeddedFontSupport.hasEmbeddedFontStream(baseFont) -> null
+            PdfEmbeddedFontSupport.isFontBold(baseFont) == edit.isBold &&
+                PdfEmbeddedFontSupport.isFontItalic(baseFont) == edit.isItalic -> baseFont
+            else -> PdfEmbeddedFontSupport.findSiblingEmbeddedFont(
+                page = page,
+                baseName = originalName,
+                wantBold = edit.isBold,
+                wantItalic = edit.isItalic,
+            )
+        }
+        val rupeeFont = PdfEmbeddedFontSupport.findEmbeddedRupeeFont(
+            page = page,
+            preferBold = edit.isBold,
+        )
+
+        val chunks = splitRupeeChunks(edit.newText)
+        val planned = ArrayList<EmbeddedTextSegment>(chunks.size)
+        for (chunk in chunks) {
+            if (chunk.isRupee) {
+                val chosenFont = when {
+                    resolvedTextFont != null && PdfEmbeddedFontSupport.canEncodeExact(resolvedTextFont, chunk.text) ->
+                        resolvedTextFont
+                    rupeeFont != null && PdfEmbeddedFontSupport.canEncodeExact(rupeeFont, chunk.text) ->
+                        rupeeFont
+                    else -> return false
+                }
+                val drawText = if (PdfEmbeddedFontSupport.isLegacyRupeeFont(chosenFont)) {
+                    chunk.text.replace(PdfEmbeddedFontSupport.RUPEE_CHAR, PdfEmbeddedFontSupport.LEGACY_RUPEE_CHAR)
+                } else {
+                    chunk.text
+                }
+                planned.add(EmbeddedTextSegment(font = chosenFont, encodedText = drawText))
+            } else {
+                val textFont = resolvedTextFont ?: return false
+                if (!PdfEmbeddedFontSupport.canEncodeExact(textFont, chunk.text)) return false
+                planned.add(EmbeddedTextSegment(font = textFont, encodedText = chunk.text))
+            }
+        }
+        if (planned.isEmpty()) return false
+
+        // Measure total advance width across all segments (including inter-segment character spacing).
+        var totalWidthPt = 0f
+        planned.forEachIndexed { idx, seg ->
+            totalWidthPt += measureTextWidthPt(seg.font, seg.encodedText, safeFontSize, safeScale, safeSpacing)
+            if (idx > 0 && safeSpacing != 0f) {
+                totalWidthPt += safeSpacing * safeScale
+            }
+        }
+        totalWidthPt = totalWidthPt.coerceAtLeast(0f)
+
+        val alignedX = computeAlignedX(
+            baseX = bounds.left,
+            boxWidth = bounds.width,
+            textWidthPt = totalWidthPt,
+            alignment = edit.alignment,
+        )
+        val baselineY = bounds.bottom + bounds.height * 0.22f
+
+        return try {
+            stream.saveGraphicsState()
+            stream.beginText()
+            setNonStrokingColorArgb(stream, edit.textColorArgb)
+            stream.setHorizontalScaling(safeScale * 100f)
+            if (safeSpacing != 0f) {
+                stream.setCharacterSpacing(safeSpacing)
+            }
+            if (edit.rotationDegrees != 0f) {
+                val rad = Math.toRadians(edit.rotationDegrees.toDouble())
+                stream.setTextMatrix(Matrix.getRotateInstance(rad, alignedX, baselineY))
+            } else {
+                stream.setTextMatrix(Matrix.getTranslateInstance(alignedX, baselineY))
+            }
+            var currentFont: PDFont? = null
+            for (seg in planned) {
+                if (seg.font !== currentFont) {
+                    stream.setFont(seg.font, safeFontSize)
+                    currentFont = seg.font
+                }
+                stream.showText(seg.encodedText)
+            }
+            stream.endText()
+            stream.restoreGraphicsState()
+            true
+        } catch (_: Throwable) {
+            runCatching { stream.endText() }
+            runCatching { stream.restoreGraphicsState() }
+            false
+        }
+    }
+
+    private fun splitRupeeChunks(text: String): List<TextRunChunk> {
+        if (text.isEmpty()) return emptyList()
+        val result = mutableListOf<TextRunChunk>()
+        var start = 0
+        var inRupee = text[0] == PdfEmbeddedFontSupport.RUPEE_CHAR
+        for (i in 1 until text.length) {
+            val chIsRupee = text[i] == PdfEmbeddedFontSupport.RUPEE_CHAR
+            if (chIsRupee != inRupee) {
+                result.add(TextRunChunk(text.substring(start, i), inRupee))
+                start = i
+                inRupee = chIsRupee
+            }
+        }
+        result.add(TextRunChunk(text.substring(start), inRupee))
+        return result
     }
 
     private fun applyAddText(

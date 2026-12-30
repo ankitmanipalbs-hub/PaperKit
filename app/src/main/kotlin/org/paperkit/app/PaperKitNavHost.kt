@@ -46,7 +46,7 @@ fun PaperKitNavHost(
         navController.navigate(route) {
             launchSingleTop = true
             if (fromToolHandoff) {
-                popUpTo(route) { inclusive = true }
+                popUpTo(PaperKitRoutes.HOME) { inclusive = false }
             }
         }
     }
@@ -85,7 +85,7 @@ fun PaperKitNavHost(
         val payload = incomingPayload ?: return@LaunchedEffect
         if (PaperKitNavigation.shouldConsumePayload(payload.token, lastConsumedPayloadToken)) {
             lastConsumedPayloadToken = payload.token
-            navigateToTool(payload.targetRoute, payload.uri)
+            navigateToTool(payload.targetRoute, payload.uri, fromToolHandoff = true)
         }
         onConsumeIncomingPayload()
     }
