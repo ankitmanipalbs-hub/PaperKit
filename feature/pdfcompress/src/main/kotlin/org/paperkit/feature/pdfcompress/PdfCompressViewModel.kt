@@ -87,59 +87,74 @@ class PdfCompressViewModel(
             val imported = mutableListOf<PdfQueueItem>()
             var failedCount = 0
             var lastError: String? = null
+            var fatalError: String? = null
+            var cancelled = false
             val existingUris = _uiState.value.queue.mapTo(HashSet()) { it.sourceUri.toString() }
 
-            withContext(Dispatchers.IO) {
-                PdfBoxInitializer.ensureInitialized(appContext)
-                for (uri in uris) {
-                    if (!existingUris.add(uri.toString())) continue
-                    var tempFile: File? = null
-                    try {
-                        val displayName = storageManager.queryDisplayName(uri)
-                            ?.takeIf { it.isNotBlank() }
-                            ?: "document_${fallbackDocCounter.incrementAndGet()}.pdf"
-                        val file = storageManager.createTempFile("compress_in_", "pdf", subDir = "pdfcompress")
-                        tempFile = file
-                        storageManager.copyUriToFile(uri, file)
-                        validatePdfFile(file)
-                        val pageCount = getValidatedPageCount(file)
-                        trackedTempFiles.add(file.absolutePath)
-                        imported.add(
-                            PdfQueueItem(
-                                sourceUri = uri,
-                                localInputPath = file.absolutePath,
-                                displayName = displayName,
-                                originalSizeBytes = file.length(),
-                                pageCount = pageCount,
-                            ),
-                        )
-                    } catch (ce: CancellationException) {
-                        tempFile?.let { runCatching { it.delete() } }
-                        throw ce
-                    } catch (err: Throwable) {
-                        tempFile?.let { runCatching { it.delete() } }
-                        failedCount++
-                        lastError = toReadablePdfError(err)
+            try {
+                withContext(Dispatchers.IO) {
+                    PdfBoxInitializer.ensureInitialized(appContext)
+                    for (uri in uris) {
+                        if (!existingUris.add(uri.toString())) continue
+                        var tempFile: File? = null
+                        try {
+                            val displayName = storageManager.queryDisplayName(uri)
+                                ?.takeIf { it.isNotBlank() }
+                                ?: "document_${fallbackDocCounter.incrementAndGet()}.pdf"
+                            val file = storageManager.createTempFile("compress_in_", "pdf", subDir = "pdfcompress")
+                            tempFile = file
+                            storageManager.copyUriToFile(uri, file)
+                            validatePdfFile(file)
+                            val pageCount = getValidatedPageCount(file)
+                            trackedTempFiles.add(file.absolutePath)
+                            imported.add(
+                                PdfQueueItem(
+                                    sourceUri = uri,
+                                    localInputPath = file.absolutePath,
+                                    displayName = displayName,
+                                    originalSizeBytes = file.length(),
+                                    pageCount = pageCount,
+                                ),
+                            )
+                        } catch (ce: CancellationException) {
+                            tempFile?.let { runCatching { it.delete() } }
+                            throw ce
+                        } catch (err: Throwable) {
+                            tempFile?.let { runCatching { it.delete() } }
+                            failedCount++
+                            lastError = toReadablePdfError(err)
+                        }
                     }
                 }
-            }
+            } catch (ce: CancellationException) {
+                cancelled = true
+                throw ce
+            } catch (err: Throwable) {
+                fatalError = toReadablePdfError(err)
+            } finally {
+                if (cancelled) {
+                    _uiState.update { it.copy(isImporting = false) }
+                } else {
+                    val snackbar = when {
+                        imported.isNotEmpty() && failedCount > 0 ->
+                            "Added ${imported.size} PDF${if (imported.size == 1) "" else "s"} ($failedCount failed: ${lastError ?: "invalid file"})"
+                        imported.isNotEmpty() ->
+                            "Added ${imported.size} PDF${if (imported.size == 1) "" else "s"}"
+                        fatalError != null ->
+                            "Could not import PDF: $fatalError"
+                        failedCount > 0 ->
+                            "Could not import PDF: ${lastError ?: "invalid file"}"
+                        else -> null
+                    }
 
-            val snackbar = when {
-                imported.isNotEmpty() && failedCount > 0 ->
-                    "Added ${imported.size} PDF${if (imported.size == 1) "" else "s"} ($failedCount failed: ${lastError ?: "invalid file"})"
-                imported.isNotEmpty() ->
-                    "Added ${imported.size} PDF${if (imported.size == 1) "" else "s"}"
-                failedCount > 0 ->
-                    "Could not import PDF: ${lastError ?: "invalid file"}"
-                else -> null
-            }
-
-            _uiState.update { state ->
-                state.copy(
-                    queue = state.queue + imported,
-                    isImporting = false,
-                    snackbarMessage = snackbar ?: state.snackbarMessage,
-                )
+                    _uiState.update { state ->
+                        state.copy(
+                            queue = if (imported.isEmpty()) state.queue else state.queue + imported,
+                            isImporting = false,
+                            snackbarMessage = snackbar ?: state.snackbarMessage,
+                        )
+                    }
+                }
             }
         }
     }

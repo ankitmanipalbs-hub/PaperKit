@@ -65,6 +65,11 @@ data class FontMatchQuery(
     val observedWidthPt: Float? = null,
     /** Optional effective font size in pt used with [observedWidthPt]. */
     val fontSizePt: Float? = null,
+    /**
+     * Optional empirical monospace check measured from actual glyph advance widths
+     * (`false` means widths vary and overrides bogus PDF `fixedPitch` descriptor flags).
+     */
+    val measuredIsFixedPitch: Boolean? = null,
 )
 
 data class FontMatchResult(
@@ -323,8 +328,13 @@ object FontMatcherEngine {
         normalizedName: String,
         query: FontMatchQuery,
     ): Triple<FontCategory, Float, String> {
-        if (query.isFixedPitchFlag == true) {
+        if (query.isFixedPitchFlag == true && query.measuredIsFixedPitch != false) {
             return Triple(FontCategory.MONOSPACE, 0.25f, "fixedPitch flag")
+        }
+        val overriddenSuffix = if (query.isFixedPitchFlag == true && query.measuredIsFixedPitch == false) {
+            ", fixedPitch overridden (proportional widths)"
+        } else {
+            ""
         }
         val monoHit = monoAliases.firstOrNull { normalizedName.contains(it) }
             ?: if (monoWordRegex.containsMatchIn(loweredCleaned)) "mono" else null
@@ -338,22 +348,22 @@ object FontMatcherEngine {
         if (!isExplicitSans) {
             val serifHit = serifAliases.firstOrNull { normalizedName.contains(it) }
             if (serifHit != null) {
-                return Triple(FontCategory.SERIF, 0.24f, "serif alias '$serifHit'")
+                return Triple(FontCategory.SERIF, 0.24f, "serif alias '$serifHit'$overriddenSuffix")
             }
         }
         if (query.isSerifFlag == true) {
-            return Triple(FontCategory.SERIF, 0.18f, "serif descriptor flag")
+            return Triple(FontCategory.SERIF, 0.18f, "serif descriptor flag$overriddenSuffix")
         }
         if (query.scannedSerifScore != null && query.scannedSerifScore >= 0.55f) {
-            return Triple(FontCategory.SERIF, 0.12f, "scanned serif strokes")
+            return Triple(FontCategory.SERIF, 0.12f, "scanned serif strokes$overriddenSuffix")
         }
         if (sansHit != null) {
-            return Triple(FontCategory.SANS_SERIF, 0.24f, "sans alias '$sansHit'")
+            return Triple(FontCategory.SANS_SERIF, 0.24f, "sans alias '$sansHit'$overriddenSuffix")
         }
         if (query.isSerifFlag == false) {
-            return Triple(FontCategory.SANS_SERIF, 0.15f, "sans descriptor flag")
+            return Triple(FontCategory.SANS_SERIF, 0.15f, "sans descriptor flag$overriddenSuffix")
         }
-        return Triple(FontCategory.SANS_SERIF, 0.0f, "default sans fallback")
+        return Triple(FontCategory.SANS_SERIF, 0.0f, "default sans fallback$overriddenSuffix")
     }
 
     private fun inferBold(

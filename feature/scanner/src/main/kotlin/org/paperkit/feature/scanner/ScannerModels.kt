@@ -121,6 +121,7 @@ data class ScannerUiState(
     val errorMessage: String? = null,
     val statusMessage: String? = null,
     val returnToReviewAfterEdit: Boolean = false,
+    val returnToReviewOnCameraBack: Boolean = false,
     val replacingPageIndex: Int? = null,
     /** Unsaved draft enhancement parameters edited in ENHANCE_FILTER; committed on Save / Apply to All. */
     val enhancementDraft: EnhancementParams? = null,
@@ -137,6 +138,54 @@ data class ScannerUiState(
 
     val isSelectedOcrAvailable: Boolean
         get() = selectedOcrScript.scripts.all { ocrPackAvailability[it] == true }
+}
+
+/**
+ * Computes the next UI state for back navigation in the 4-step scanner flow.
+ * Returns `null` when the host should exit the scanner, or the updated [ScannerUiState]
+ * when navigation is handled internally. Strictly acyclic so Back can always exit.
+ */
+internal fun ScannerUiState.navigateBackState(): ScannerUiState? = when (step) {
+    ScannerStep.CAMERA -> {
+        if ((returnToReviewOnCameraBack || replacingPageIndex != null) && pages.isNotEmpty()) {
+            copy(
+                step = ScannerStep.REVIEW,
+                returnToReviewOnCameraBack = false,
+                returnToReviewAfterEdit = false,
+                replacingPageIndex = null,
+            )
+        } else {
+            null
+        }
+    }
+    ScannerStep.CORNER_ADJUST -> {
+        val goToReview = (returnToReviewAfterEdit || pages.size > 1) && pages.isNotEmpty()
+        copy(
+            step = if (goToReview) ScannerStep.REVIEW else ScannerStep.CAMERA,
+            returnToReviewAfterEdit = false,
+            returnToReviewOnCameraBack = false,
+            replacingPageIndex = null,
+        )
+    }
+    ScannerStep.ENHANCE_FILTER -> {
+        if (returnToReviewAfterEdit && pages.isNotEmpty()) {
+            copy(
+                step = ScannerStep.REVIEW,
+                returnToReviewAfterEdit = false,
+                returnToReviewOnCameraBack = false,
+                replacingPageIndex = null,
+                enhancementDraft = null,
+            )
+        } else {
+            copy(
+                step = ScannerStep.CORNER_ADJUST,
+                returnToReviewOnCameraBack = false,
+                replacingPageIndex = null,
+                enhancementDraft = null,
+            )
+        }
+    }
+    ScannerStep.REVIEW -> null
 }
 
 /**

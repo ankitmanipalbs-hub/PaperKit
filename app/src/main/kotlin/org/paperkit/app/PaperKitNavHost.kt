@@ -7,8 +7,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -17,7 +20,6 @@ import kotlinx.coroutines.launch
 import org.paperkit.app.ui.HomeScreen
 import org.paperkit.app.ui.LicensesAndPrivacyScreen
 import org.paperkit.app.ui.SettingsScreen
-import org.paperkit.core.common.ToolOrigin
 import java.io.File
 
 @Composable
@@ -32,8 +34,10 @@ fun PaperKitNavHost(
     val settings by container.settingsRepository.settings.collectAsState()
     val toolInitialUris = remember { mutableStateMapOf<String, Uri>() }
     val homeSnackbarHostState = remember { SnackbarHostState() }
+    var lastConsumedPayloadToken by rememberSaveable { mutableStateOf<String?>(null) }
 
     fun navigateToTool(route: String, uri: Uri? = null, fromToolHandoff: Boolean = false) {
+        if (!PaperKitNavigation.isKnownToolRoute(route)) return
         if (uri != null) {
             toolInitialUris[route] = uri
         } else {
@@ -47,16 +51,43 @@ fun PaperKitNavHost(
         }
     }
 
-    fun popTool(route: String) {
-        toolInitialUris.remove(route)
-        navController.popBackStack()
+    fun safeNavigateBack(expectedRoute: String? = null) {
+        when (
+            PaperKitNavigation.decideBackAction(
+                currentRoute = navController.currentDestination?.route,
+                expectedRoute = expectedRoute,
+            )
+        ) {
+            BackNavAction.IGNORE_STALE, BackNavAction.AT_HOME -> return
+            BackNavAction.POP_OR_HOME -> {
+                if (expectedRoute != null) {
+                    toolInitialUris.remove(expectedRoute)
+                }
+                val popped = navController.popBackStack()
+                if (
+                    PaperKitNavigation.decidePostPopAction(
+                        popSucceeded = popped,
+                        routeAfterPop = navController.currentDestination?.route,
+                    ) == PostPopAction.NAVIGATE_HOME_CLEAR_STACK
+                ) {
+                    navController.navigate(PaperKitRoutes.HOME) {
+                        popUpTo(navController.graph.id) { inclusive = true }
+                        launchSingleTop = true
+                    }
+                }
+            }
+        }
     }
 
-    LaunchedEffect(incomingPayload) {
-        if (incomingPayload != null) {
-            navigateToTool(incomingPayload.targetRoute, incomingPayload.uri)
-            onConsumeIncomingPayload()
+    fun popTool(route: String) = safeNavigateBack(expectedRoute = route)
+
+    LaunchedEffect(incomingPayload?.token) {
+        val payload = incomingPayload ?: return@LaunchedEffect
+        if (PaperKitNavigation.shouldConsumePayload(payload.token, lastConsumedPayloadToken)) {
+            lastConsumedPayloadToken = payload.token
+            navigateToTool(payload.targetRoute, payload.uri)
         }
+        onConsumeIncomingPayload()
     }
 
     NavHost(
@@ -89,15 +120,10 @@ fun PaperKitNavHost(
                     }
                     val isPdf = file.mimeType.equals("application/pdf", ignoreCase = true) ||
                         f.extension.equals("pdf", ignoreCase = true)
-                    val targetRoute = if (isPdf) {
-                        if (file.toolOrigin == ToolOrigin.PDF_COMPRESS) {
-                            PaperKitRoutes.PDF_COMPRESS
-                        } else {
-                            PaperKitRoutes.PDF_EDITOR
-                        }
-                    } else {
-                        file.toolOrigin.route
-                    }
+                    val targetRoute = PaperKitNavigation.resolveRecentTargetRoute(
+                        isPdf = isPdf,
+                        toolOrigin = file.toolOrigin,
+                    )
                     navigateToTool(targetRoute, uri)
                 },
                 onShareRecent = { file ->
@@ -123,7 +149,11 @@ fun PaperKitNavHost(
                 onDeleteRecent = { id ->
                     scope.launch { container.recentFileRepository.remove(id) }
                 },
-                onOpenSettings = { navController.navigate(PaperKitRoutes.SETTINGS) },
+                onOpenSettings = {
+                    navController.navigate(PaperKitRoutes.SETTINGS) {
+                        launchSingleTop = true
+                    }
+                },
             )
         }
 
@@ -135,14 +165,18 @@ fun PaperKitNavHost(
                 onSetThemeMode = container.settingsRepository::setThemeMode,
                 onSetDefaultDpi = container.settingsRepository::setDefaultDpi,
                 onSetStripExif = container.settingsRepository::setStripExifByDefault,
-                onOpenLicenses = { navController.navigate(PaperKitRoutes.LICENSES) },
-                onBack = { navController.popBackStack() },
+                onOpenLicenses = {
+                    navController.navigate(PaperKitRoutes.LICENSES) {
+                        launchSingleTop = true
+                    }
+                },
+                onBack = { safeNavigateBack(PaperKitRoutes.SETTINGS) },
             )
         }
 
         composable(PaperKitRoutes.LICENSES) {
             LicensesAndPrivacyScreen(
-                onBack = { navController.popBackStack() },
+                onBack = { safeNavigateBack(PaperKitRoutes.LICENSES) },
             )
         }
 

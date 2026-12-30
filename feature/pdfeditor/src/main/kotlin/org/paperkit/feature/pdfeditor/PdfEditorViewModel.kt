@@ -87,7 +87,9 @@ class PdfEditorViewModel(
 
     private var editSession = PdfEditSession(sourcePdfPath = "")
     private var lastConsumedInitialUri: Uri? = null
+    private var openPdfJob: Job? = null
     private var loadPageJob: Job? = null
+    private var ocrJob: Job? = null
     private var thumbnailsJob: Job? = null
     private var searchCountJob: Job? = null
     private val pageRequestId = AtomicLong(0L)
@@ -115,10 +117,12 @@ class PdfEditorViewModel(
     }
 
     fun openPdf(uri: Uri) {
+        openPdfJob?.cancel()
         loadPageJob?.cancel()
+        ocrJob?.cancel()
         thumbnailsJob?.cancel()
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, progressMessage = "Opening PDF…") }
+        openPdfJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, isOcrRunning = false, progressMessage = "Opening PDF…") }
             var createdWorkFile: File? = null
             try {
                 val (workFile, displayName, count) = withContext(Dispatchers.IO) {
@@ -180,6 +184,33 @@ class PdfEditorViewModel(
         loadCurrentPage(clamped)
     }
 
+    fun retryCurrentPage() {
+        val state = _uiState.value
+        if (!state.hasDocument) return
+        loadCurrentPage(state.currentPageIndex)
+    }
+
+    fun cancelLoading() {
+        openPdfJob?.cancel()
+        openPdfJob = null
+        loadPageJob?.cancel()
+        loadPageJob = null
+        pageRequestId.incrementAndGet()
+        _uiState.update { it.copy(isLoading = false, progressMessage = null) }
+    }
+
+    fun cancelOcr() {
+        ocrJob?.cancel()
+        ocrJob = null
+        _uiState.update {
+            it.copy(
+                isOcrRunning = false,
+                progressMessage = null,
+                snackbarMessage = "OCR cancelled.",
+            )
+        }
+    }
+
     private fun loadCurrentPage(pageIndex: Int) {
         val path = _uiState.value.sourceFilePath ?: return
         val file = File(path)
@@ -204,7 +235,6 @@ class PdfEditorViewModel(
                     Triple(Pair(wPt, hPt), rendered, runs)
                 }
                 if (reqId != pageRequestId.get()) return@launch
-                _pageBitmap.value = bmp
                 _uiState.update { state ->
                     state.copy(
                         currentPageIndex = pageIndex,
@@ -215,6 +245,7 @@ class PdfEditorViewModel(
                         progressMessage = null,
                     )
                 }
+                _pageBitmap.value = bmp
                 recomputeSearchMatchCount()
             } catch (ce: CancellationException) {
                 throw ce
@@ -286,7 +317,8 @@ class PdfEditorViewModel(
             )
         }
 
-        viewModelScope.launch {
+        ocrJob?.cancel()
+        ocrJob = viewModelScope.launch {
             try {
                 val (lines, engineName, warnings) = withContext(Dispatchers.Default) {
                     ocrPackManager.ensureBundledAssetsExtracted()
@@ -1263,8 +1295,11 @@ class PdfEditorViewModel(
                         shareUri = shareUri,
                     )
                 }
+                editSession.markSaved()
+                val snapshot = editSession.state
                 _uiState.update {
                     it.copy(
+                        isDirty = snapshot.isDirty,
                         isExporting = false,
                         progressMessage = null,
                         exportedInfo = info,
@@ -1517,7 +1552,9 @@ class PdfEditorViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        openPdfJob?.cancel()
         loadPageJob?.cancel()
+        ocrJob?.cancel()
         thumbnailsJob?.cancel()
         searchCountJob?.cancel()
         val filesToDelete = synchronized(trackedTempFiles) {

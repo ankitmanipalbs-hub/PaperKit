@@ -314,6 +314,8 @@ class ScannerViewModel(
                         filterThumbnails = emptyMap(),
                         pageThumbnails = cleanedThumbs + (page.id to thumb),
                         thumbnailsVersion = current.thumbnailsVersion + 1,
+                        returnToReviewAfterEdit = current.returnToReviewOnCameraBack || current.replacingPageIndex != null,
+                        returnToReviewOnCameraBack = false,
                         replacingPageIndex = null,
                         isProcessing = false,
                         processingTitle = "",
@@ -324,6 +326,7 @@ class ScannerViewModel(
                 }
                 replacedPage?.let { deletePageFilesAsync(it) }
             } catch (e: CancellationException) {
+                clearProcessingState(resetCapturing = true)
                 throw e
             } catch (t: Throwable) {
                 withContext(Dispatchers.IO) { runCatching { file.delete() } }
@@ -374,7 +377,8 @@ class ScannerViewModel(
                     }
                     onPhotoCaptured(tempFile)
                 } catch (e: CancellationException) {
-                    tempFile?.let { f -> withContext(Dispatchers.IO) { runCatching { f.delete() } } }
+                    clearProcessingState()
+                    tempFile?.let { f -> runCatching { f.delete() } }
                     throw e
                 } catch (t: Throwable) {
                     tempFile?.let { f -> withContext(Dispatchers.IO) { runCatching { f.delete() } } }
@@ -506,6 +510,8 @@ class ScannerViewModel(
                         pages = current.pages + importedPages,
                         activePageIndex = (current.pages.size + importedPages.size - 1).coerceAtLeast(0),
                         step = ScannerStep.REVIEW,
+                        returnToReviewAfterEdit = false,
+                        returnToReviewOnCameraBack = false,
                         replacingPageIndex = null,
                         enhancementDraft = null,
                         pageThumbnails = current.pageThumbnails + importedThumbs,
@@ -518,6 +524,7 @@ class ScannerViewModel(
                     )
                 }
             } catch (e: CancellationException) {
+                clearProcessingState(clearReplacing = true)
                 throw e
             } catch (t: Throwable) {
                 _uiState.update {
@@ -695,6 +702,7 @@ class ScannerViewModel(
                 }
                 deleteFilesAsync(listOfNotNull(oldEnhancedPath, oldWarpedPath))
             } catch (e: CancellationException) {
+                clearProcessingState()
                 throw e
             } catch (t: Throwable) {
                 _uiState.update {
@@ -811,6 +819,7 @@ class ScannerViewModel(
                         enhancementDraft = null,
                         step = ScannerStep.REVIEW,
                         returnToReviewAfterEdit = false,
+                        returnToReviewOnCameraBack = false,
                         isProcessing = false,
                         processingTitle = "",
                         processingMessage = null,
@@ -818,6 +827,7 @@ class ScannerViewModel(
                 }
                 deleteFilesAsync(listOfNotNull(oldEnhancedPath))
             } catch (e: CancellationException) {
+                clearProcessingState()
                 throw e
             } catch (t: Throwable) {
                 _uiState.update {
@@ -898,6 +908,7 @@ class ScannerViewModel(
                         enhancementDraft = null,
                         step = ScannerStep.REVIEW,
                         returnToReviewAfterEdit = false,
+                        returnToReviewOnCameraBack = false,
                         isProcessing = false,
                         processingTitle = "",
                         processingMessage = null,
@@ -907,6 +918,7 @@ class ScannerViewModel(
                 }
                 deleteFilesAsync(oldEnhancedPaths)
             } catch (e: CancellationException) {
+                clearProcessingState()
                 throw e
             } catch (t: Throwable) {
                 _uiState.update {
@@ -929,6 +941,7 @@ class ScannerViewModel(
             it.copy(
                 step = ScannerStep.REVIEW,
                 returnToReviewAfterEdit = false,
+                returnToReviewOnCameraBack = false,
                 replacingPageIndex = null,
             )
         }
@@ -939,6 +952,8 @@ class ScannerViewModel(
         _uiState.update {
             it.copy(
                 step = ScannerStep.CAMERA,
+                returnToReviewAfterEdit = false,
+                returnToReviewOnCameraBack = it.pages.isNotEmpty(),
                 replacingPageIndex = null,
                 liveQuad = null,
                 liveQuadDetected = false,
@@ -953,6 +968,8 @@ class ScannerViewModel(
         _uiState.update {
             it.copy(
                 step = ScannerStep.CAMERA,
+                returnToReviewAfterEdit = false,
+                returnToReviewOnCameraBack = true,
                 replacingPageIndex = index,
                 liveQuad = null,
                 liveQuadDetected = false,
@@ -997,6 +1014,9 @@ class ScannerViewModel(
                 thumbnailsVersion = state.thumbnailsVersion + 1,
                 activePageIndex = list.lastIndex,
                 step = if (isEmpty) ScannerStep.CAMERA else ScannerStep.REVIEW,
+                returnToReviewAfterEdit = if (isEmpty) false else state.returnToReviewAfterEdit,
+                returnToReviewOnCameraBack = if (isEmpty) false else state.returnToReviewOnCameraBack,
+                replacingPageIndex = if (isEmpty) null else state.replacingPageIndex,
                 activeOriginalBitmap = if (isEmpty) null else state.activeOriginalBitmap,
                 activeWarpedBitmap = if (isEmpty) null else state.activeWarpedBitmap,
                 activePreviewBitmap = if (isEmpty) null else state.activePreviewBitmap,
@@ -1039,11 +1059,13 @@ class ScannerViewModel(
                         activeOriginalBitmap = bitmap,
                         step = ScannerStep.CORNER_ADJUST,
                         returnToReviewAfterEdit = true,
+                        returnToReviewOnCameraBack = false,
                         isProcessing = false,
                         processingTitle = "",
                     )
                 }
             } catch (e: CancellationException) {
+                clearProcessingState()
                 throw e
             } catch (t: Throwable) {
                 _uiState.update {
@@ -1098,11 +1120,13 @@ class ScannerViewModel(
                         filterThumbnails = thumbs,
                         step = ScannerStep.ENHANCE_FILTER,
                         returnToReviewAfterEdit = true,
+                        returnToReviewOnCameraBack = false,
                         isProcessing = false,
                         processingTitle = "",
                     )
                 }
             } catch (e: CancellationException) {
+                clearProcessingState()
                 throw e
             } catch (t: Throwable) {
                 _uiState.update {
@@ -1122,52 +1146,30 @@ class ScannerViewModel(
      */
     fun navigateBack(): Boolean {
         previewEnhanceJob?.cancel()
-        val state = _uiState.value
-        return when (state.step) {
-            ScannerStep.CAMERA -> {
-                if (state.replacingPageIndex != null || state.pages.isNotEmpty()) {
-                    _uiState.update {
-                        it.copy(step = ScannerStep.REVIEW, replacingPageIndex = null)
-                    }
-                    true
-                } else {
-                    false
-                }
+        var handled = false
+        _uiState.update { current ->
+            val next = current.navigateBackState()
+            if (next != null) {
+                handled = true
+                next
+            } else {
+                handled = false
+                current
             }
-            ScannerStep.CORNER_ADJUST -> {
-                val target = if (state.returnToReviewAfterEdit || state.pages.size > 1) {
-                    ScannerStep.REVIEW
-                } else {
-                    ScannerStep.CAMERA
-                }
-                _uiState.update {
-                    it.copy(step = target, returnToReviewAfterEdit = false)
-                }
-                true
-            }
-            ScannerStep.ENHANCE_FILTER -> {
-                if (state.returnToReviewAfterEdit) {
-                    _uiState.update {
-                        it.copy(
-                            step = ScannerStep.REVIEW,
-                            returnToReviewAfterEdit = false,
-                            enhancementDraft = null,
-                        )
-                    }
-                } else {
-                    _uiState.update {
-                        it.copy(
-                            step = ScannerStep.CORNER_ADJUST,
-                            enhancementDraft = null,
-                        )
-                    }
-                }
-                true
-            }
-            ScannerStep.REVIEW -> {
-                _uiState.update { it.copy(step = ScannerStep.CAMERA) }
-                true
-            }
+        }
+        return handled
+    }
+
+    private fun clearProcessingState(resetCapturing: Boolean = false, clearReplacing: Boolean = false) {
+        _uiState.update {
+            it.copy(
+                isCapturing = if (resetCapturing) false else it.isCapturing,
+                isProcessing = false,
+                processingTitle = "",
+                processingMessage = null,
+                processingProgress = null,
+                replacingPageIndex = if (clearReplacing) null else it.replacingPageIndex,
+            )
         }
     }
 
@@ -1242,6 +1244,7 @@ class ScannerViewModel(
                     )
                 }
             } catch (e: CancellationException) {
+                clearProcessingState()
                 throw e
             } catch (t: Throwable) {
                 _uiState.update {

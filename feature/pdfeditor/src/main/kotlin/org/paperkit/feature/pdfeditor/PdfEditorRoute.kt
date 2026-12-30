@@ -109,6 +109,7 @@ fun PdfEditorRoute(
     val thumbnails by viewModel.thumbnails.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var isExiting by remember { mutableStateOf(false) }
     val isDark = isSystemInDarkTheme()
 
     val openPdfLauncher = rememberLauncherForActivityResult(
@@ -139,29 +140,65 @@ fun PdfEditorRoute(
         viewModel.consumeSnackbar()
     }
 
-    val handleBack: () -> Unit = {
-        when {
-            state.isMatchingAnotherLine -> viewModel.cancelMatchAnotherLine()
-            state.isDirty -> viewModel.showExitConfirmDialog()
-            else -> onBack()
+    val exitCleanly: () -> Unit = {
+        if (!isExiting) {
+            isExiting = true
+            onBack()
         }
     }
 
-    BackHandler(enabled = state.isMatchingAnotherLine || state.isDirty) {
+    val hasBackIntercept = isExiting ||
+        showOverflowMenu ||
+        state.showExitConfirmDialog ||
+        state.missingOcrPackMessage != null ||
+        state.exportedInfo != null ||
+        state.showOcrPicker ||
+        state.showSearchReplace ||
+        state.showSignaturePad ||
+        state.showPageManager ||
+        state.activeTextSheet != null ||
+        state.isMatchingAnotherLine ||
+        state.toolMode != EditorToolMode.SELECT_MATCH ||
+        state.isDirty
+
+    val handleBack: () -> Unit = {
+        when {
+            isExiting -> Unit
+            showOverflowMenu -> showOverflowMenu = false
+            state.showExitConfirmDialog -> viewModel.dismissExitConfirmDialog()
+            state.missingOcrPackMessage != null -> viewModel.dismissMissingOcrPackDialog()
+            state.exportedInfo != null -> viewModel.dismissExportDialog()
+            state.showOcrPicker -> viewModel.closeOcrPicker()
+            state.showSearchReplace -> viewModel.closeSearchReplace()
+            state.showSignaturePad -> viewModel.closeSignaturePad()
+            state.showPageManager -> viewModel.closePageManager()
+            state.activeTextSheet != null -> viewModel.dismissTextSheet()
+            state.isMatchingAnotherLine -> viewModel.cancelMatchAnotherLine()
+            state.toolMode != EditorToolMode.SELECT_MATCH -> viewModel.selectToolMode(EditorToolMode.SELECT_MATCH)
+            state.isDirty -> viewModel.showExitConfirmDialog()
+            else -> exitCleanly()
+        }
+    }
+
+    BackHandler(enabled = hasBackIntercept) {
         handleBack()
     }
 
     Scaffold(
         topBar = {
-            PaperKitTopBar(
-                title = state.displayName ?: "PDF Editor",
-                subtitle = if (state.hasDocument) {
-                    "Page ${state.currentPageIndex + 1}/${state.pageCount} · ${state.edits.size} edit${if (state.edits.size == 1) "" else "s"}"
-                } else {
-                    "Multilingual offline PDF editor"
-                },
-                onBack = handleBack,
-                actions = {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 2.dp,
+            ) {
+                PaperKitTopBar(
+                    title = state.displayName ?: "PDF Editor",
+                    subtitle = if (state.hasDocument) {
+                        "Page ${state.currentPageIndex + 1}/${state.pageCount} · ${state.edits.size} edit${if (state.edits.size == 1) "" else "s"}"
+                    } else {
+                        "Multilingual offline PDF editor"
+                    },
+                    onBack = handleBack,
+                    actions = {
                     if (state.hasDocument) {
                         IconButton(
                             onClick = viewModel::undo,
@@ -227,6 +264,7 @@ fun PdfEditorRoute(
                     }
                 },
             )
+            }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
@@ -434,6 +472,7 @@ fun PdfEditorRoute(
                             isMatchingAnotherLine = state.isMatchingAnotherLine,
                             inkColorArgb = state.inkColorArgb,
                             highlightColorArgb = state.highlightColorArgb,
+                            selectedBounds = state.activeTextSheet?.takeIf { !it.isAddNewMode }?.bounds,
                             onNativeRunTap = viewModel::onNativeRunTapped,
                             onOcrLineTap = viewModel::onOcrLineTapped,
                             onAddTextTap = viewModel::onCanvasTapForAddText,
@@ -442,6 +481,22 @@ fun PdfEditorRoute(
                             onRedactRectComplete = { rect -> viewModel.addRedactRect(rect) },
                             modifier = Modifier.weight(1f),
                         )
+                    } else if (!state.isLoading) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            EmptyStateCard(
+                                icon = Icons.Rounded.EditNote,
+                                title = "Unable to render page",
+                                description = "Page ${state.currentPageIndex + 1} failed to render. Tap Retry to try again.",
+                                actionLabel = "Retry",
+                                onAction = viewModel::retryCurrentPage,
+                            )
+                        }
                     }
                 }
             }
@@ -457,6 +512,11 @@ fun PdfEditorRoute(
                 else -> "Processing…"
             },
             message = state.progressMessage,
+            onCancel = when {
+                state.isOcrRunning -> viewModel::cancelOcr
+                state.isLoading -> viewModel::cancelLoading
+                else -> null
+            },
         )
     }
 
@@ -506,10 +566,10 @@ fun PdfEditorRoute(
                 TextButton(
                     onClick = {
                         viewModel.dismissExitConfirmDialog()
-                        onBack()
+                        exitCleanly()
                     },
                 ) {
-                    Text("Discard", color = MaterialTheme.colorScheme.error)
+                    Text("Discard & Exit", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {

@@ -177,8 +177,34 @@ class PdfEditApplier(
             return
         }
 
-        // Direct vector PDF text for Latin scripts
+        // Direct vector PDF text for Latin scripts; fall back to HarfBuzz shaped patch when the
+        // selected PDF font cannot encode every glyph (e.g. ₹ U+20B9 with Type1 WinAnsi fallback).
         val pdfFont = loadCachedFont(doc, descriptor, fontCache)
+        if (!canEncodeWithFont(pdfFont, edit.newText)) {
+            val drewShaped = try {
+                drawShapedIndicText(
+                    doc = doc,
+                    stream = stream,
+                    text = edit.newText,
+                    descriptor = descriptor,
+                    fontSizePt = edit.fontSizePt,
+                    textColorArgb = edit.textColorArgb,
+                    backgroundColorArgb = Color.TRANSPARENT,
+                    x = bounds.left,
+                    topY = bounds.top,
+                    maxWidthPt = bounds.width.takeIf { it > 4f },
+                    alignment = edit.alignment,
+                    horizontalScale = safeScale,
+                    rotationDegrees = edit.rotationDegrees,
+                    dpi = indicPatchDpi,
+                    fontCache = fontCache,
+                )
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            if (drewShaped) return
+        }
         val safeFontSize = edit.fontSizePt.takeIf { it.isFinite() }?.coerceIn(4f, 144f) ?: 12f
         val alignedX = computeAlignedX(
             baseX = bounds.left,
@@ -243,6 +269,31 @@ class PdfEditApplier(
         }
 
         val pdfFont = loadCachedFont(doc, descriptor, fontCache)
+        if (!canEncodeWithFont(pdfFont, edit.text)) {
+            val drewShaped = try {
+                drawShapedIndicText(
+                    doc = doc,
+                    stream = stream,
+                    text = edit.text,
+                    descriptor = descriptor,
+                    fontSizePt = safeFontSize,
+                    textColorArgb = edit.textColorArgb,
+                    backgroundColorArgb = Color.TRANSPARENT,
+                    x = edit.position.x,
+                    topY = edit.position.y + safeFontSize,
+                    maxWidthPt = edit.maxWidthPt,
+                    alignment = edit.alignment,
+                    horizontalScale = safeScale,
+                    rotationDegrees = edit.rotationDegrees,
+                    dpi = indicPatchDpi,
+                    fontCache = fontCache,
+                )
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            if (drewShaped) return
+        }
         val lines = edit.text.split('\n')
         val lineHeight = safeFontSize * 1.25f
 
@@ -349,7 +400,7 @@ class PdfEditApplier(
                 } else {
                     stream.setTextMatrix(Matrix.getTranslateInstance(drawX, baselineY))
                 }
-                stream.showText(text.replace('\n', ' '))
+                drawTextSafely(stream, pdfFont, text.replace('\n', ' '))
                 stream.endText()
                 stream.restoreGraphicsState()
             } catch (_: Throwable) {
@@ -519,6 +570,13 @@ class PdfEditApplier(
         return ((baseWidth + extraSpacing) * horizontalScale).coerceAtLeast(0f)
     }
 
+    private fun canEncodeWithFont(font: PDFont, text: String): Boolean = try {
+        font.encode(text)
+        true
+    } catch (_: Throwable) {
+        false
+    }
+
     private fun drawTextSafely(
         stream: PDPageContentStream,
         font: PDFont,
@@ -527,13 +585,19 @@ class PdfEditApplier(
         try {
             stream.showText(text)
         } catch (_: Throwable) {
-            val ascii = buildString(text.length) {
-                for (ch in text) {
-                    if (ch.code in 0x20..0x7E) append(ch)
+            val encodable = buildString(text.length) {
+                var i = 0
+                while (i < text.length) {
+                    val cp = text.codePointAt(i)
+                    val s = String(Character.toChars(cp))
+                    if (canEncodeWithFont(font, s)) {
+                        append(s)
+                    }
+                    i += Character.charCount(cp)
                 }
             }
-            if (ascii.isNotEmpty()) {
-                stream.showText(ascii)
+            if (encodable.isNotEmpty()) {
+                stream.showText(encodable)
             }
         }
     }

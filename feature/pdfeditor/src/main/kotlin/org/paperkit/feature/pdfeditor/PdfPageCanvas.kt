@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -26,6 +25,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -57,6 +57,8 @@ import org.paperkit.core.pdf.RedactEdit
 import org.paperkit.core.pdf.ReplaceTextEdit
 import org.paperkit.core.pdf.TextEditAlignment
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -91,11 +93,14 @@ fun PdfPageCanvas(
     onRedactRectComplete: (PdfRect) -> Unit,
     modifier: Modifier = Modifier,
     pageIndex: Int = 0,
+    selectedBounds: PdfRect? = null,
 ) {
     val activeStroke = remember { mutableStateListOf<Offset>() }
     var dragStart by remember { mutableStateOf<Offset?>(null) }
     var dragCurrent by remember { mutableStateOf<Offset?>(null) }
-    val pageImageBitmap = remember(pageBitmap) { pageBitmap.asImageBitmap() }
+    val pageImageBitmap = remember(pageBitmap) {
+        if (!pageBitmap.isRecycled) pageBitmap.asImageBitmap() else null
+    }
 
     // Cache decoded bitmaps for AddImageEdit and ReplaceTextEdit.inpaintedPatchPath off the Main thread.
     val editImagePaths = remember(edits) {
@@ -144,18 +149,21 @@ fun PdfPageCanvas(
         val surfaceH = (safePageH * scale).dp
 
         val innerContent: @Composable () -> Unit = {
-            Surface(
-                shadowElevation = 6.dp,
-                color = Color.White,
-                modifier = Modifier.size(width = surfaceW, height = surfaceH),
+            Box(
+                modifier = Modifier
+                    .size(width = surfaceW, height = surfaceH)
+                    .shadow(elevation = 4.dp, clip = false)
+                    .background(Color.White),
             ) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Image(
-                        bitmap = pageImageBitmap,
-                        contentDescription = "PDF page ${pageIndex + 1}",
-                        contentScale = ContentScale.FillBounds,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                Box(modifier = Modifier.fillMaxSize().background(Color.White)) {
+                    if (pageImageBitmap != null && !pageBitmap.isRecycled) {
+                        Image(
+                            bitmap = pageImageBitmap,
+                            contentDescription = "PDF page ${pageIndex + 1}",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
 
                     val gestureModifier = when (toolMode) {
                         EditorToolMode.SELECT_MATCH, EditorToolMode.ADD_TEXT -> {
@@ -172,21 +180,30 @@ fun PdfPageCanvas(
                                     }
 
                                     // Prefer exact containment (pad = 0f) before expanded pad = 3f so adjacent boxes don't steal taps.
+                                    // Skip blank/whitespace-only runs and break area ties by closest center distance.
                                     fun findHitNative(pad: Float): PdfTextRun? =
                                         nativeRuns
                                             .filter { r ->
-                                                pdfX in (r.bounds.left - pad)..(r.bounds.right + pad) &&
+                                                r.text.isNotBlank() &&
+                                                    pdfX in (r.bounds.left - pad)..(r.bounds.right + pad) &&
                                                     pdfY in (r.bounds.bottom - pad)..(r.bounds.top + pad)
                                             }
-                                            .minByOrNull { it.bounds.width * it.bounds.height }
+                                            .minWithOrNull(
+                                                compareBy<PdfTextRun> { it.bounds.width * it.bounds.height }
+                                                    .thenBy { hypot(pdfX - it.bounds.centerX, pdfY - it.bounds.centerY) },
+                                            )
 
                                     fun findHitOcr(pad: Float): DetectedOcrLine? =
                                         ocrLines
                                             .filter { l ->
-                                                pdfX in (l.bounds.left - pad)..(l.bounds.right + pad) &&
+                                                l.text.isNotBlank() &&
+                                                    pdfX in (l.bounds.left - pad)..(l.bounds.right + pad) &&
                                                     pdfY in (l.bounds.bottom - pad)..(l.bounds.top + pad)
                                             }
-                                            .minByOrNull { it.bounds.width * it.bounds.height }
+                                            .minWithOrNull(
+                                                compareBy<DetectedOcrLine> { it.bounds.width * it.bounds.height }
+                                                    .thenBy { hypot(pdfX - it.bounds.centerX, pdfY - it.bounds.centerY) },
+                                            )
 
                                     val exactNative = findHitNative(0f)
                                     if (exactNative != null) {
@@ -293,6 +310,7 @@ fun PdfPageCanvas(
                                 Color(0xFF2563EB)
                             }
                             nativeRuns.forEach { run ->
+                                if (run.text.isBlank()) return@forEach
                                 val left = run.bounds.left * sx
                                 val top = toCanvasTop(run.bounds.top)
                                 val rectW = (run.bounds.width * sx).coerceAtLeast(2f)
@@ -312,6 +330,7 @@ fun PdfPageCanvas(
 
                             val ocrStrokeColor = PaperKitColors.WarmAmber
                             ocrLines.forEach { line ->
+                                if (line.text.isBlank()) return@forEach
                                 val left = line.bounds.left * sx
                                 val top = toCanvasTop(line.bounds.top)
                                 val rectW = (line.bounds.width * sx).coerceAtLeast(2f)
@@ -330,6 +349,25 @@ fun PdfPageCanvas(
                             }
                         }
 
+                        // Highlight currently selected/active box even when boxes overlap
+                        if (selectedBounds != null) {
+                            val left = selectedBounds.left * sx
+                            val top = toCanvasTop(selectedBounds.top)
+                            val rectW = (selectedBounds.width * sx).coerceAtLeast(2f)
+                            val rectH = (selectedBounds.height * sy).coerceAtLeast(2f)
+                            drawRect(
+                                color = PaperKitColors.RoyalTeal.copy(alpha = 0.18f),
+                                topLeft = Offset(left, top),
+                                size = Size(rectW, rectH),
+                            )
+                            drawRect(
+                                color = PaperKitColors.RoyalTeal,
+                                topLeft = Offset(left, top),
+                                size = Size(rectW, rectH),
+                                style = Stroke(width = 2.dp.toPx()),
+                            )
+                        }
+
                         // 2. Live preview overlays for queued PdfEditSession edits
                         edits.forEach { edit ->
                             when (edit) {
@@ -338,7 +376,10 @@ fun PdfPageCanvas(
                                     val top = toCanvasTop(edit.bounds.top)
                                     val w = (edit.bounds.width * sx).coerceAtLeast(1f)
                                     val h = (edit.bounds.height * sy).coerceAtLeast(1f)
+                                    val padX = (1.5f * sx).coerceAtLeast(1f)
+                                    val padY = (1.5f * sy).coerceAtLeast(1f)
                                     val patchBmp = edit.inpaintedPatchPath?.let { cachedEditBitmaps[it] }
+                                    val hasRotation = abs(edit.rotationDegrees) > 0.1f
                                     if (patchBmp != null) {
                                         drawImage(
                                             image = patchBmp,
@@ -346,11 +387,26 @@ fun PdfPageCanvas(
                                             dstSize = IntSize(w.roundToInt().coerceAtLeast(1), h.roundToInt().coerceAtLeast(1)),
                                         )
                                     } else {
-                                        drawRect(
-                                            color = Color(edit.backgroundColorArgb),
-                                            topLeft = Offset(left, top),
-                                            size = Size(w, h),
-                                        )
+                                        val opaqueBg = 0xFF000000.toInt() or edit.backgroundColorArgb
+                                        drawIntoCanvas { canvas ->
+                                            val nc = canvas.nativeCanvas
+                                            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                                color = opaqueBg
+                                                style = Paint.Style.FILL
+                                            }
+                                            nc.save()
+                                            if (hasRotation) {
+                                                nc.rotate(-edit.rotationDegrees, left + w * 0.5f, top + h * 0.5f)
+                                            }
+                                            nc.drawRect(
+                                                left - padX,
+                                                top - padY,
+                                                left + w + padX,
+                                                top + h + padY,
+                                                bgPaint,
+                                            )
+                                            nc.restore()
+                                        }
                                     }
                                     drawRect(
                                         color = PaperKitColors.RoyalTeal.copy(alpha = 0.55f),
@@ -361,16 +417,12 @@ fun PdfPageCanvas(
                                     if (edit.newText.isNotBlank()) {
                                         drawIntoCanvas { canvas ->
                                             val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                                                color = edit.textColorArgb
+                                                color = 0xFF000000.toInt() or edit.textColorArgb
                                                 textSize = (edit.fontSizePt * sy).coerceAtLeast(6f)
-                                                typeface = Typeface.create(
-                                                    Typeface.DEFAULT,
-                                                    when {
-                                                        edit.isBold && edit.isItalic -> Typeface.BOLD_ITALIC
-                                                        edit.isBold -> Typeface.BOLD
-                                                        edit.isItalic -> Typeface.ITALIC
-                                                        else -> Typeface.NORMAL
-                                                    },
+                                                typeface = resolvePreviewTypeface(
+                                                    fontMatchId = edit.fontMatchId,
+                                                    isBold = edit.isBold,
+                                                    isItalic = edit.isItalic,
                                                 )
                                                 textScaleX = edit.widthScale.coerceIn(0.65f, 1.45f)
                                                 letterSpacing = (edit.letterSpacingPt / edit.fontSizePt.coerceAtLeast(1f)).coerceIn(-0.25f, 0.8f)
@@ -390,7 +442,7 @@ fun PdfPageCanvas(
                                             val baseY = top + h * 0.78f
                                             val nc = canvas.nativeCanvas
                                             nc.save()
-                                            if (kotlin.math.abs(edit.rotationDegrees) > 0.1f) {
+                                            if (hasRotation) {
                                                 nc.rotate(-edit.rotationDegrees, left + w * 0.5f, top + h * 0.5f)
                                             }
                                             lines.forEachIndexed { idx, lineText ->
@@ -406,16 +458,12 @@ fun PdfPageCanvas(
                                     val y = toCanvasTop(edit.position.y)
                                     drawIntoCanvas { canvas ->
                                         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                                            color = edit.textColorArgb
+                                            color = 0xFF000000.toInt() or edit.textColorArgb
                                             textSize = (edit.fontSizePt * sy).coerceAtLeast(6f)
-                                            typeface = Typeface.create(
-                                                Typeface.DEFAULT,
-                                                when {
-                                                    edit.isBold && edit.isItalic -> Typeface.BOLD_ITALIC
-                                                    edit.isBold -> Typeface.BOLD
-                                                    edit.isItalic -> Typeface.ITALIC
-                                                    else -> Typeface.NORMAL
-                                                },
+                                            typeface = resolvePreviewTypeface(
+                                                fontMatchId = edit.fontMatchId,
+                                                isBold = edit.isBold,
+                                                isItalic = edit.isItalic,
                                             )
                                             textScaleX = edit.widthScale.coerceIn(0.65f, 1.45f)
                                             letterSpacing = (edit.letterSpacingPt / edit.fontSizePt.coerceAtLeast(1f)).coerceIn(-0.25f, 0.8f)
@@ -429,7 +477,7 @@ fun PdfPageCanvas(
                                         val lineHeight = paint.textSize * 1.18f
                                         val nc = canvas.nativeCanvas
                                         nc.save()
-                                        if (kotlin.math.abs(edit.rotationDegrees) > 0.1f) {
+                                        if (abs(edit.rotationDegrees) > 0.1f) {
                                             nc.rotate(-edit.rotationDegrees, x, y)
                                         }
                                         lines.forEachIndexed { idx, lineText ->
@@ -555,6 +603,25 @@ fun PdfPageCanvas(
             innerContent()
         }
     }
+}
+
+private fun resolvePreviewTypeface(
+    fontMatchId: String,
+    isBold: Boolean,
+    isItalic: Boolean,
+): Typeface {
+    val base = when {
+        fontMatchId.contains("Mono", ignoreCase = true) -> Typeface.MONOSPACE
+        fontMatchId.contains("Serif", ignoreCase = true) -> Typeface.SERIF
+        else -> Typeface.SANS_SERIF
+    }
+    val style = when {
+        isBold && isItalic -> Typeface.BOLD_ITALIC
+        isBold -> Typeface.BOLD
+        isItalic -> Typeface.ITALIC
+        else -> Typeface.NORMAL
+    }
+    return Typeface.create(base, style)
 }
 
 private fun decodeThumbnailBounded(file: File, maxDim: Int): Bitmap? = runCatching {

@@ -17,11 +17,13 @@ import org.paperkit.core.common.ThemeMode
 import org.paperkit.core.designsystem.theme.PaperKitTheme
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 
 data class IncomingIntentPayload(
     val uri: Uri,
     val mimeType: String,
     val targetRoute: String,
+    val token: String = UUID.randomUUID().toString(),
 )
 
 class MainActivity : ComponentActivity() {
@@ -56,7 +58,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        pendingPayload = extractPayload(intent)
+        extractPayload(intent)?.let { pendingPayload = it }
         clearHandledIntent(intent)
     }
 

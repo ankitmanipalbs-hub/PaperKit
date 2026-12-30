@@ -58,6 +58,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,7 +72,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.paperkit.core.designsystem.theme.PaperKitColors
@@ -171,9 +174,34 @@ fun TextMatchEditSheet(
             }
 
             // Full IME multilingual editable field (English, Hindi, Tamil, Telugu, Bengali)
+            // Keep a local TextFieldValue so IME composing spans, Indic matras, ₹, and cursor
+            // are preserved synchronously across async StateFlow updates.
+            val sheetFieldKey = remember(state.pageIndex, state.bounds, state.originalText, state.isAddNewMode) {
+                "${state.pageIndex}_${state.bounds.left}_${state.bounds.bottom}_${state.originalText}_${state.isAddNewMode}"
+            }
+            var replacementFieldValue by remember(sheetFieldKey) {
+                mutableStateOf(
+                    TextFieldValue(
+                        text = state.replacementText,
+                        selection = TextRange(state.replacementText.length),
+                    ),
+                )
+            }
+            LaunchedEffect(state.replacementText) {
+                if (state.replacementText != replacementFieldValue.text) {
+                    val clampedSel = replacementFieldValue.selection.end.coerceIn(0, state.replacementText.length)
+                    replacementFieldValue = TextFieldValue(
+                        text = state.replacementText,
+                        selection = TextRange(clampedSel),
+                    )
+                }
+            }
             OutlinedTextField(
-                value = state.replacementText,
-                onValueChange = { updated -> onUpdate { it.copy(replacementText = updated) } },
+                value = replacementFieldValue,
+                onValueChange = { updated ->
+                    replacementFieldValue = updated
+                    onUpdate { it.copy(replacementText = updated.text) }
+                },
                 label = { Text(if (state.isAddNewMode) "Text to insert" else "Replacement text") },
                 placeholder = { Text("Type English, हिन्दी, தமிழ், తెలుగు, বাংলা…") },
                 minLines = 2,
